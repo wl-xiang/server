@@ -3,7 +3,7 @@
 # Server Manager - background service management script.
 # POSIX sh compatible (dash / bash / busybox ash).
 #
-# Commands: start | stop | shutdown | status | logs | restart | clean | help
+# Commands: start | stop | shutdown | status | ps | logs | restart | clean | help
 # =============================================================================
 
 # -----------------------------------------------------------------------------
@@ -70,16 +70,42 @@ load_env() {
         case "${_le_key}" in
             ''|*[!A-Za-z0-9_]*|[0-9]*) continue ;;
         esac
-        # Strip a trailing comment. For unquoted values a "#" preceded by
-        # whitespace starts a comment:
-        #   KEY=value # comment   -> KEY=value
-        # Values that contain a "#" inside quoted shell syntax are kept as-is.
-        case "${_le_val}" in
-            \"*|\'*) ;;
-            *'"'*|*"'"*) ;;
-            *" #"*)     _le_val=${_le_val%%" #"*} ;;
-            *"${TAB}#"*) _le_val=${_le_val%%"${TAB}#"*} ;;
-        esac
+        # Strip a trailing comment: the first "#" that is preceded by
+        # whitespace and sits OUTSIDE quotes starts the comment.
+        #   KEY=value # comment           -> KEY=value
+        #   KEY=echo "a # b" # comment    -> KEY=echo "a # b"
+        # An unterminated quote disables stripping (the value is kept as-is).
+        _le_rest=${_le_val}
+        while [ -n "${_le_rest}" ]; do
+            case "${_le_rest}" in
+                \"*) _le_qc='"' ;;
+                \'*) _le_qc="'" ;;
+                *)  _le_qc='' ;;
+            esac
+            if [ -n "${_le_qc}" ]; then
+                # Skip the quoted segment; without a closing quote we are done.
+                _le_rest=${_le_rest#?}
+                case "${_le_rest}" in
+                    *"${_le_qc}"*) _le_rest=${_le_rest#*"${_le_qc}"} ;;
+                    *) break ;;
+                esac
+                continue
+            fi
+            # Next quote position vs. next unquoted comment position. (dash
+            # cannot take the length of a nested expansion, hence the temps.)
+            _le_nq=${_le_rest%%\"*}
+            _le_tmp=${_le_rest%%\'*}
+            [ "${#_le_tmp}" -lt "${#_le_nq}" ] && _le_nq=${_le_tmp}
+            _le_nc=${_le_rest%%" #"*}
+            _le_tmp=${_le_rest%%"${TAB}#"*}
+            [ "${#_le_tmp}" -lt "${#_le_nc}" ] && _le_nc=${_le_tmp}
+            if [ "${#_le_nc}" -le "${#_le_nq}" ]; then
+                _le_val=${_le_val%"${_le_rest}"}${_le_nc}
+                break
+            fi
+            # A quoted segment comes first: resume the scan right at its quote.
+            _le_rest=${_le_rest#*"${_le_nq}"}
+        done
         _le_val=${_le_val%"${_le_val##*[![:space:]]}"}
         # Strip one pair of surrounding quotes. Anything after the closing
         # quote (whitespace and/or a trailing comment) is discarded.
@@ -112,7 +138,9 @@ _anchor_path() {
     esac
     # Normalize paths that already exist (removes "./" and ".." segments).
     if [ -d "${_ap_path}" ]; then
-        ( cd "${_ap_path}" 2>/dev/null && pwd )
+        # Fall back to the configured path when the directory cannot be
+        # entered (no search permission), so errors name the real directory.
+        ( cd "${_ap_path}" 2>/dev/null && pwd ) || printf '%s\n' "${_ap_path}"
     else
         printf '%s\n' "${_ap_path}"
     fi
@@ -254,13 +282,24 @@ process_alive() {
     [ "${_pa_pid}" -gt 1 ] 2>/dev/null || return 1
     if [ "${HAVE_PROC}" = 1 ]; then
         _pa_state=$(proc_field "${_pa_pid}" 1)
-        [ -n "${_pa_state}" ] || return 1
-        # A zombie has already exited; treat it as dead so that stop does not
-        # wait forever on a process its parent never reaps.
-        [ "${_pa_state}" = "Z" ] && return 1
-        return 0
+        if [ -n "${_pa_state}" ]; then
+            # A zombie has already exited; treat it as dead so that stop does not
+            # wait forever on a process its parent never reaps.
+            [ "${_pa_state}" = "Z" ] && return 1
+            return 0
+        fi
+        # /proc exists but is unreadable for this process (hidepid=2):
+        # fall through to kill -0 instead of declaring the process dead.
     fi
     kill -0 "${_pa_pid}" 2>/dev/null
+}
+
+# Signal a whole process group. dash only accepts the "--" form while busybox
+# ash only accepts the form without "--". A usage error happens before any
+# signal is sent, so trying both never delivers the signal twice.
+kill_group() {
+    kill -s "$1" -- "-$2" 2>/dev/null && return 0
+    kill -s "$1" "-$2" 2>/dev/null
 }
 
 group_alive() {
@@ -269,9 +308,7 @@ group_alive() {
         ''|*[!0-9]*) return 1 ;;
     esac
     [ "${_ga_pg}" -gt 1 ] 2>/dev/null || return 1
-    # "kill -0 -- -PGID" is not portable (dash rejects the negative operand);
-    # "-s 0" is understood by every POSIX kill implementation.
-    kill -s 0 -- "-${_ga_pg}" 2>/dev/null
+    kill_group 0 "${_ga_pg}"
 }
 
 # -----------------------------------------------------------------------------
@@ -352,16 +389,37 @@ write_pid_file() {
 LOCK_HELD=0
 LOCK_ERROR=""
 
+# Read "PID STARTTIME" from the lock file into _lo_pid / _lo_start.
+# Locks written by older versions only contain the PID (start time unknown).
+lock_owner() {
+    _lo_line=$(head -n 1 "${LOCK_FILE}" 2>/dev/null)
+    _lo_pid=${_lo_line%% *}
+    _lo_start=${_lo_line#* }
+    [ "${_lo_line}" = "${_lo_start}" ] && _lo_start=""
+    case "${_lo_pid}" in
+        ''|*[!0-9]*) _lo_pid="" ;;
+    esac
+}
+
+# False only when PID is provably a recycled process (recorded start time
+# differs from the current one). An unknown start time is trusted.
+same_process() {
+    [ -n "$2" ] || return 0
+    _sp_now=$(proc_field "$1" 20)
+    [ -z "${_sp_now}" ] || [ "${_sp_now}" = "$2" ]
+}
+
 acquire_lock() {
     if ! ensure_dir "${STATE_DIR}"; then
         LOCK_ERROR="cannot create state directory '${STATE_DIR}' (check permissions)"
         return 2
     fi
 
+    _al_start=$(proc_field "$$" 20)
     _al_tries=0
     while [ "${_al_tries}" -lt 3 ]; do
         _al_tries=$((_al_tries + 1))
-        if ( set -C; printf '%s\n' "$$" > "${LOCK_FILE}" ) 2>/dev/null; then
+        if ( set -C; printf '%s %s\n' "$$" "${_al_start}" > "${LOCK_FILE}" ) 2>/dev/null; then
             LOCK_HELD=1
             return 0
         fi
@@ -369,21 +427,16 @@ acquire_lock() {
             LOCK_ERROR="cannot create lock file '${LOCK_FILE}' (check STATE_DIR permissions)"
             return 2
         fi
-        _al_owner=$(head -n 1 "${LOCK_FILE}" 2>/dev/null)
-        case "${_al_owner}" in
-            ''|*[!0-9]*) _al_owner="" ;;
-        esac
-        if [ -z "${_al_owner}" ]; then
+        lock_owner
+        if [ -z "${_lo_pid}" ]; then
             # The lock may have been observed between creation and the owner
             # write; give the owner a chance before declaring it stale.
             sleep 1
-            _al_owner=$(head -n 1 "${LOCK_FILE}" 2>/dev/null)
-            case "${_al_owner}" in
-                ''|*[!0-9]*) _al_owner="" ;;
-            esac
+            lock_owner
         fi
-        if [ -n "${_al_owner}" ] && process_alive "${_al_owner}"; then
-            LOCK_ERROR="another operation is already in progress (pid ${_al_owner})"
+        if [ -n "${_lo_pid}" ] && process_alive "${_lo_pid}" \
+            && same_process "${_lo_pid}" "${_lo_start}"; then
+            LOCK_ERROR="another operation is already in progress (pid ${_lo_pid})"
             return 1
         fi
         rm -f "${LOCK_FILE}" 2>/dev/null
@@ -394,8 +447,8 @@ acquire_lock() {
 
 release_lock() {
     [ "${LOCK_HELD}" = 1 ] || return 0
-    _rl_owner=$(head -n 1 "${LOCK_FILE}" 2>/dev/null)
-    if [ "${_rl_owner}" = "$$" ]; then
+    _rl_line=$(head -n 1 "${LOCK_FILE}" 2>/dev/null)
+    if [ "${_rl_line%% *}" = "$$" ]; then
         rm -f "${LOCK_FILE}" 2>/dev/null
     fi
     LOCK_HELD=0
@@ -410,7 +463,7 @@ signal_target() {
     _sg_pg=$3
     _sg_pgv=$4
     if [ "${_sg_pgv}" = 1 ] && [ -n "${_sg_pg}" ]; then
-        kill -s "${_sg_sig}" -- "-${_sg_pg}" 2>/dev/null && return 0
+        kill_group "${_sg_sig}" "${_sg_pg}" && return 0
     fi
     kill -s "${_sg_sig}" "${_sg_pid}" 2>/dev/null
 }
@@ -473,19 +526,21 @@ show_log_tail() {
     done
 }
 
-# Run a hook command in WORK_DIR, appending its output to the log. Returns the
-# hook exit status so callers can react to failures.
+# Run a hook command in WORK_DIR, appending its output to the log (or to the
+# file given as the optional third argument). Returns the hook exit status so
+# callers can react to failures.
 run_hook() {
     _rh_label=$1
     _rh_cmd=$2
+    _rh_out=${3:-${LOG_FILE}}
     [ -n "${_rh_cmd}" ] || return 0
     printf '\n===== [%s hook] %s =====\n' \
-        "${_rh_label}" "$(date '+%Y-%m-%d %H:%M:%S')" >> "${LOG_FILE}"
+        "${_rh_label}" "$(date '+%Y-%m-%d %H:%M:%S')" >> "${_rh_out}"
     if [ "${HOOK_TIMEOUT}" -gt 0 ] 2>/dev/null && command -v timeout >/dev/null 2>&1; then
         ( cd "${WORK_DIR}" 2>/dev/null && timeout "${HOOK_TIMEOUT}" sh -c "${_rh_cmd}" ) \
-            >> "${LOG_FILE}" 2>&1
+            >> "${_rh_out}" 2>&1
     else
-        ( cd "${WORK_DIR}" 2>/dev/null && sh -c "${_rh_cmd}" ) >> "${LOG_FILE}" 2>&1
+        ( cd "${WORK_DIR}" 2>/dev/null && sh -c "${_rh_cmd}" ) >> "${_rh_out}" 2>&1
     fi
 }
 
@@ -504,11 +559,15 @@ resolve_commands() {
     AFTER_COMMAND=${CLI_AFTER_COMMAND:-${ENV_AFTER_COMMAND}}
 }
 
-# Build the script executed by the detached shell: the user command followed by
-# an exit-status recorder. Keeping the wrapper alive until the command exits
-# means the recorded PID stays valid for the whole lifetime of the service and
-# the actual exit status ends up in the log.
+# Build the script executed by the detached shell. The runner first records its
+# own PID into "$2": when setsid has to fork, "$!" belongs to a short-lived
+# parent, so the manager must not rely on it. The user command follows, then an
+# exit-status recorder. Keeping the wrapper alive until the command exits means
+# the recorded PID stays valid for the whole lifetime of the service and the
+# actual exit status ends up in the log.
 build_runner() {
+    # shellcheck disable=SC2016  # this is text for the runner, not for this shell
+    printf '%s\n' 'printf "%s\n" "$$" > "$2"'
     printf '%s\n' "${START_COMMAND}"
     printf '%s\n' 'status=$?'
     cat <<'RUNNER_EOF'
@@ -555,16 +614,21 @@ verify_start() {
 }
 
 # Called when the manager receives INT/TERM while a start is in progress.
-# shellcheck disable=SC2317  # invoked indirectly through a signal trap
+# shellcheck disable=SC2329  # invoked indirectly through a signal trap
 start_abort() {
     _sa_code=$1
     trap - INT TERM
+    # The runner may have published its PID after the last check.
+    if [ -z "${START_PID}" ] && [ -n "${_sh_pid_file}" ] && [ -s "${_sh_pid_file}" ]; then
+        START_PID=$(head -n 1 "${_sh_pid_file}" 2>/dev/null)
+    fi
     if [ -n "${START_PID}" ]; then
         signal_target KILL "${START_PID}" "${START_PGID}" "${START_PGID_VALID}"
         wait_target_gone "${START_PID}" "${START_PGID}" "${START_PGID_VALID}" 3
         rm -f "${PID_FILE}" 2>/dev/null
         START_PID=""
     fi
+    rm -f "${_sh_pid_file}" 2>/dev/null
     release_lock
     print_error "Start aborted by signal"
     exit "${_sa_code}"
@@ -574,12 +638,24 @@ start_service() {
     START_PID=""
     START_PGID=""
     START_PGID_VALID=0
+    _sh_pid_file=""
 
     if [ -z "${START_COMMAND}" ]; then
         print_error "Error: START_COMMAND is not defined"
         print_info "Provide it through .env, the environment, or --command:"
         print_info "  $0 start --command \"python3 /path/to/your/server.py\""
         return 1
+    fi
+
+    # Idempotent like "systemctl start": a second start while the service is
+    # running must not rotate the live log, spawn a duplicate instance and
+    # overwrite the PID file (which would orphan the running one). The caller
+    # holds the lock, so there is no race here. A stale PID file is removed by
+    # check_pid and the start proceeds normally.
+    if check_pid; then
+        print_warn "Server is already running (PID: ${CUR_PID}); nothing to start"
+        print_info "Use '$0 restart' to restart it"
+        return 0
     fi
 
     if ! ensure_dir "${STATE_DIR}"; then
@@ -602,27 +678,41 @@ start_service() {
 
     CMD_SUMMARY=$(printf '%s' "${START_COMMAND}" | tr '\n\t' '  ' | cut -c1-200)
 
+    # BEFORE_COMMAND runs before the log is rotated. Its output is collected in
+    # a temporary file: when the hook fails nothing is rotated, so the previous
+    # run's log stays where it was, and the hook output is appended to it.
+    _sh_hook_log="${LOG_FILE}.hook.$$"
+    if ! : > "${_sh_hook_log}" 2>/dev/null; then
+        print_error "Error: cannot write to log directory: ${LOG_DIR}"
+        return 1
+    fi
+    printf '===== %s | start | command: %s =====\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" "${CMD_SUMMARY}" >> "${_sh_hook_log}"
+
+    if ! run_hook before "${BEFORE_COMMAND}" "${_sh_hook_log}"; then
+        cat "${_sh_hook_log}" >> "${LOG_FILE}" 2>/dev/null
+        rm -f "${_sh_hook_log}" 2>/dev/null
+        print_error "Error: BEFORE_COMMAND failed; server was not started"
+        show_log_tail
+        return 1
+    fi
+
     if rotate_log; then
         if ! : > "${LOG_FILE}" 2>/dev/null; then
             print_error "Error: cannot write log file: ${LOG_FILE}"
+            rm -f "${_sh_hook_log}" 2>/dev/null
             return 1
         fi
     else
         print_warn "Warning: log rotation failed; appending to the existing log"
         if ! : >> "${LOG_FILE}" 2>/dev/null; then
             print_error "Error: cannot write log file: ${LOG_FILE}"
+            rm -f "${_sh_hook_log}" 2>/dev/null
             return 1
         fi
     fi
-
-    printf '===== %s | start | command: %s =====\n' \
-        "$(date '+%Y-%m-%d %H:%M:%S')" "${CMD_SUMMARY}" >> "${LOG_FILE}"
-
-    if ! run_hook before "${BEFORE_COMMAND}"; then
-        print_error "Error: BEFORE_COMMAND failed; server was not started"
-        show_log_tail
-        return 1
-    fi
+    cat "${_sh_hook_log}" >> "${LOG_FILE}" 2>/dev/null
+    rm -f "${_sh_hook_log}" 2>/dev/null
 
     _ss_runner=$(build_runner)
 
@@ -631,29 +721,54 @@ start_service() {
     trap 'start_abort 130' INT
     trap 'start_abort 143' TERM
 
+    # The runner publishes its own PID to this file (see build_runner).
+    _sh_pid_file="${STATE_DIR}/.${PID_FILE_NAME}.start.$$"
+    rm -f "${_sh_pid_file}" 2>/dev/null
+
     # shellcheck disable=SC2094  # the log path is passed as an argument, not read
     if command -v setsid >/dev/null 2>&1; then
-        setsid sh -c "${_ss_runner}" manager "${LOG_FILE}" >> "${LOG_FILE}" 2>&1 < /dev/null &
+        setsid sh -c "${_ss_runner}" manager "${LOG_FILE}" "${_sh_pid_file}" \
+            >> "${LOG_FILE}" 2>&1 < /dev/null &
     else
-        nohup sh -c "${_ss_runner}" manager "${LOG_FILE}" >> "${LOG_FILE}" 2>&1 < /dev/null &
+        nohup sh -c "${_ss_runner}" manager "${LOG_FILE}" "${_sh_pid_file}" \
+            >> "${LOG_FILE}" 2>&1 < /dev/null &
     fi
-    START_PID=$!
+    _sh_bg=$!
 
-    if [ -n "${START_PID}" ]; then
-        _ss_pg=$(proc_field "${START_PID}" 3)
-        if [ -n "${_ss_pg}" ] && [ "${_ss_pg}" = "${START_PID}" ]; then
-            START_PGID=${_ss_pg}
-            START_PGID_VALID=1
+    # Wait for the runner's PID instead of trusting "$!": setsid forks when
+    # its caller is a process group leader, and "$!" then exits at once. The
+    # runner writes the file right after setsid() completed, which also
+    # guarantees that its process group is already in place. Typically this
+    # loop finishes on the first or second iteration.
+    START_PID=""
+    _sh_i=0
+    while [ "${_sh_i}" -lt 500 ]; do
+        if [ -s "${_sh_pid_file}" ]; then
+            START_PID=$(head -n 1 "${_sh_pid_file}" 2>/dev/null)
+            break
+        fi
+        _sh_i=$((_sh_i + 1))
+    done
+    if [ -z "${START_PID}" ]; then
+        # Heavy load can delay the runner beyond the busy loop; wait once more.
+        sleep 1
+        if [ -s "${_sh_pid_file}" ]; then
+            START_PID=$(head -n 1 "${_sh_pid_file}" 2>/dev/null)
         fi
     fi
+    rm -f "${_sh_pid_file}" 2>/dev/null
+    case "${START_PID}" in
+        ''|*[!0-9]*) START_PID=${_sh_bg} ;;
+    esac
 
-    if [ -z "${START_PID}" ]; then
-        print_error "Error: failed to spawn the service"
-        return 1
+    _ss_pg=$(proc_field "${START_PID}" 3)
+    if [ -n "${_ss_pg}" ] && [ "${_ss_pg}" = "${START_PID}" ]; then
+        START_PGID=${_ss_pg}
+        START_PGID_VALID=1
     fi
 
     # Record the PID before waiting so that an interrupted manager never leaves
-    # an untracked service behind (this also closes the duplicate-start window).
+    # an untracked service behind.
     if ! write_pid_file "${START_PID}" "$(proc_field "${START_PID}" 20)" \
         "${START_PGID}" "${START_PGID_VALID}"; then
         print_error "Error: cannot write PID file: ${PID_FILE}"
@@ -664,6 +779,7 @@ start_service() {
 
     if ! verify_start; then
         trap - INT TERM
+        rm -f "${_sh_pid_file}" 2>/dev/null
         print_error "Error: failed to start server (${START_FAIL_REASON})"
         signal_target KILL "${START_PID}" "${START_PGID}" "${START_PGID_VALID}"
         wait_target_gone "${START_PID}" "${START_PGID}" "${START_PGID_VALID}" 3
@@ -674,6 +790,20 @@ start_service() {
     fi
 
     trap - INT TERM
+    # The runner may have published its PID after the wait above.
+    rm -f "${_sh_pid_file}" 2>/dev/null
+
+    # Belt and braces: if the process group was not detectable at spawn time,
+    # it certainly is now, so refresh the PID file to enable group signalling.
+    if [ "${START_PGID_VALID}" != 1 ]; then
+        _ss_pg=$(proc_field "${START_PID}" 3)
+        if [ -n "${_ss_pg}" ] && [ "${_ss_pg}" = "${START_PID}" ]; then
+            START_PGID=${_ss_pg}
+            START_PGID_VALID=1
+            write_pid_file "${START_PID}" "$(proc_field "${START_PID}" 20)" \
+                "${START_PGID}" "${START_PGID_VALID}" 2>/dev/null
+        fi
+    fi
 
     if ! run_hook after "${AFTER_COMMAND}"; then
         print_warn "Warning: AFTER_COMMAND failed (the server is running)"
@@ -771,6 +901,7 @@ stop_service() {
 }
 
 do_stop() {
+    [ $# -eq 0 ] || { print_error "Error: unknown option for stop: $1"; return 1; }
     validate_config || return 1
     acquire_lock
     _dst_rc=$?
@@ -785,6 +916,7 @@ do_stop() {
 }
 
 do_shutdown() {
+    [ $# -eq 0 ] || { print_error "Error: unknown option for shutdown: $1"; return 1; }
     validate_config || return 1
     acquire_lock
     _dsd_rc=$?
@@ -805,7 +937,9 @@ do_restart() {
     resolve_commands
     validate_config || return 1
     if [ -z "${START_COMMAND}" ]; then
-        print_error "Error: START_COMMAND is not defined; refusing to stop the server without a command to start it again"
+        print_error "Error: START_COMMAND is not defined"
+        print_info "Provide it through .env, the environment, or --command:"
+        print_info "  $0 restart --command \"python3 /path/to/your/server.py\""
         return 1
     fi
     acquire_lock
@@ -838,6 +972,7 @@ do_restart() {
 # status / logs / clean
 # -----------------------------------------------------------------------------
 do_status() {
+    [ $# -eq 0 ] || { print_error "Error: unknown option for status: $1"; return 1; }
     if check_pid; then
         printf 'Server is %brunning%b (PID: %s)\n' "${C_OK}" "${C_RST_OUT}" "${CUR_PID}"
         _st_cmd=$(meta_get cmd)
@@ -864,6 +999,120 @@ do_status() {
         fi
     fi
     return 3
+}
+
+# -----------------------------------------------------------------------------
+# ps: list every process that belongs to the managed service (the wrapper shell
+# recorded in the PID file plus all of its descendants), parents first.
+# -----------------------------------------------------------------------------
+# Prints "<pid> <depth> <state> <ppid> <pgid> <starttime>" for the whole tree
+# rooted at $1. /proc/<pid>/stat is parsed with the same "up to the last ')'"
+# rule as proc_field, so a comm containing spaces or parentheses is safe.
+process_tree() {
+    cat /proc/[0-9]*/stat 2>/dev/null | awk -v root="$1" '
+        {
+            pid = $1
+            rest = $0
+            sub(/^[0-9]+ \(.*\) /, "", rest)
+            split(rest, f, " ")
+            ppid[pid] = f[2]
+            state[pid] = f[1]
+            pgrp[pid] = f[3]
+            start[pid] = f[20]
+            seen[++n] = pid
+        }
+        END {
+            if (!(root in ppid)) exit 0
+            depth[root] = 0
+            queue[++tail] = root
+            while (head < tail) {
+                head++
+                cur = queue[head]
+                print cur, depth[cur], state[cur], ppid[cur], pgrp[cur], start[cur]
+                for (i = 1; i <= n; i++)
+                    if (seen[i] != root && ppid[seen[i]] == cur) {
+                        depth[seen[i]] = depth[cur] + 1
+                        queue[++tail] = seen[i]
+                    }
+            }
+        }'
+}
+
+format_elapsed() {
+    _fe_s=$1
+    _fe_d=$((_fe_s / 86400))
+    _fe_s=$((_fe_s % 86400))
+    if [ "${_fe_d}" -gt 0 ]; then
+        printf '%sd-%02d:%02d:%02d' "${_fe_d}" "$((_fe_s / 3600))" "$((_fe_s % 3600 / 60))" "$((_fe_s % 60))"
+    else
+        printf '%02d:%02d:%02d' "$((_fe_s / 3600))" "$((_fe_s % 3600 / 60))" "$((_fe_s % 60))"
+    fi
+}
+
+do_ps() {
+    [ $# -eq 0 ] || { print_error "Error: unknown option for ps: $1"; return 1; }
+
+    if ! check_pid; then
+        print_info "Server is stopped"
+        return 3
+    fi
+
+    if [ "${HAVE_PROC}" != 1 ]; then
+        # Without /proc fall back to the system ps command.
+        if [ -f "${PID_FILE}" ] && [ "${CUR_PGID_VALID}" = 1 ]; then
+            ps -eo pid,ppid,pgid,stat,etime,args 2>/dev/null | awk -v g="${CUR_PGID}" 'NR == 1 || $3 == g'
+        else
+            ps -eo pid,ppid,pgid,stat,etime,args 2>/dev/null | awk -v r="${CUR_PID}" 'NR == 1 || $1 == r || $2 == r'
+        fi
+        return $?
+    fi
+
+    _ps_tree=$(process_tree "${CUR_PID}")
+    _ps_count=$(printf '%s\n' "${_ps_tree}" | grep -c '[0-9]')
+    if [ "${_ps_count}" -eq 0 ]; then
+        print_info "Server is running (PID: ${CUR_PID}); no process details available (/proc unreadable)"
+        return 0
+    fi
+
+    if [ "${CUR_PGID_VALID}" = 1 ]; then
+        _ps_hdr="Server process tree (PID: ${CUR_PID}, PGID: ${CUR_PGID}, ${_ps_count} process(es)):"
+    else
+        _ps_hdr="Server process tree (PID: ${CUR_PID}, ${_ps_count} process(es)):"
+    fi
+    print_info "${_ps_hdr}"
+    printf '  %-7s %-7s %-7s %-5s %-10s %s\n' "PID" "PPID" "PGID" "STATE" "ELAPSED" "COMMAND"
+
+    _ps_tck=$(getconf CLK_TCK 2>/dev/null)
+    case "${_ps_tck}" in
+        ''|*[!0-9]*) _ps_tck=100 ;;
+    esac
+    _ps_up=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)
+    _ps_up=${_ps_up%%.*}
+    case "${_ps_up}" in
+        ''|*[!0-9]*) _ps_up=0 ;;
+    esac
+
+    printf '%s\n' "${_ps_tree}" | while read -r _ps_pid _ps_depth _ps_state _ps_ppid _ps_pg _ps_start; do
+        if [ "${_ps_pid}" = "${CUR_PID}" ]; then
+            # The wrapper's argv is the multi-line runner script; show the
+            # recorded start command instead.
+            _ps_cmd="sh -c (wrapper) $(meta_get cmd)"
+        else
+            _ps_cmd=$(tr '\0\n' '  ' < "/proc/${_ps_pid}/cmdline" 2>/dev/null | cut -c1-70)
+        fi
+        [ -n "${_ps_cmd}" ] || _ps_cmd='?'
+        _ps_indent=''
+        _ps_i=0
+        while [ "${_ps_i}" -lt "${_ps_depth}" ]; do
+            _ps_indent="  ${_ps_indent}"
+            _ps_i=$((_ps_i + 1))
+        done
+        _ps_elapsed=$((_ps_up - _ps_start / _ps_tck))
+        [ "${_ps_elapsed}" -ge 0 ] || _ps_elapsed=0
+        printf '%s  %-7s %-7s %-7s %-5s %-10s %s\n' "${_ps_indent}" "${_ps_pid}" "${_ps_ppid}" "${_ps_pg}" \
+            "${_ps_state}" "$(format_elapsed "${_ps_elapsed}")" "${_ps_cmd}"
+    done
+    return 0
 }
 
 do_log() {
@@ -909,10 +1158,12 @@ do_log() {
     fi
 
     if [ "${_lg_follow}" = 1 ]; then
+        # -F re-opens the file by name after a rotation (GNU, BSD and busybox
+        # all support it); fall back to plain -f where it is unavailable.
         if [ -n "${_lg_lines}" ]; then
-            tail -n "${_lg_lines}" -f "${LOG_FILE}"
+            tail -n "${_lg_lines}" -F "${LOG_FILE}" 2>/dev/null || tail -n "${_lg_lines}" -f "${LOG_FILE}"
         else
-            tail -f "${LOG_FILE}"
+            tail -F "${LOG_FILE}" 2>/dev/null || tail -f "${LOG_FILE}"
         fi
     else
         if [ -n "${_lg_lines}" ]; then
@@ -921,6 +1172,17 @@ do_log() {
             tail -n +1 "${LOG_FILE}"
         fi
     fi
+}
+
+# Number of log files that "clean" would remove (current log + backups).
+count_log_files() {
+    _clf_n=0
+    for _clf_file in "${LOG_FILE}" "${LOG_FILE}".bak.*; do
+        if [ -f "${_clf_file}" ]; then
+            _clf_n=$((_clf_n + 1))
+        fi
+    done
+    printf '%s\n' "${_clf_n}"
 }
 
 do_clean() {
@@ -954,6 +1216,43 @@ do_clean() {
         return 1
     fi
 
+    # Counting, dry-run and the confirmation happen BEFORE the lock is taken:
+    # a pending prompt must never block start/stop. The running check is
+    # repeated under the lock, where it is authoritative.
+    if [ ! -d "${LOG_DIR}" ]; then
+        print_info "No log files to clean"
+        return 0
+    fi
+
+    _cl_count=$(count_log_files)
+    if [ "${_cl_count}" -eq 0 ]; then
+        print_info "No log files to clean"
+        return 0
+    fi
+
+    if [ "${_cl_dry}" = 1 ]; then
+        for _cl_file in "${LOG_FILE}" "${LOG_FILE}".bak.*; do
+            if [ -f "${_cl_file}" ]; then
+                print_info "would remove: ${_cl_file}"
+            fi
+        done
+        print_info "Dry run: ${_cl_count} log file(s) would be removed"
+        return 0
+    fi
+
+    if [ "${_cl_yes}" != 1 ] && [ -t 0 ]; then
+        printf 'Delete %s log file(s) in %s? [y/N] ' "${_cl_count}" "${LOG_DIR}"
+        _cl_answer=""
+        read -r _cl_answer || _cl_answer=""
+        case "${_cl_answer}" in
+            y|Y|yes|YES) ;;
+            *)
+                print_info "Aborted"
+                return 1
+                ;;
+        esac
+    fi
+
     acquire_lock
     _cl_rc=$?
     if [ "${_cl_rc}" -ne 0 ]; then
@@ -967,48 +1266,11 @@ do_clean() {
         return 1
     fi
 
-    if [ ! -d "${LOG_DIR}" ]; then
-        release_lock
-        print_info "No log files to clean"
-        return 0
-    fi
-
-    _cl_count=0
-    for _cl_file in "${LOG_FILE}" "${LOG_FILE}".bak.*; do
-        if [ -f "${_cl_file}" ]; then
-            _cl_count=$((_cl_count + 1))
-        fi
-    done
-
+    _cl_count=$(count_log_files)
     if [ "${_cl_count}" -eq 0 ]; then
         release_lock
         print_info "No log files to clean"
         return 0
-    fi
-
-    if [ "${_cl_dry}" = 1 ]; then
-        for _cl_file in "${LOG_FILE}" "${LOG_FILE}".bak.*; do
-            if [ -f "${_cl_file}" ]; then
-                print_info "would remove: ${_cl_file}"
-            fi
-        done
-        release_lock
-        print_info "Dry run: ${_cl_count} log file(s) would be removed"
-        return 0
-    fi
-
-    if [ "${_cl_yes}" != 1 ] && [ -t 0 ]; then
-        printf 'Delete %s log file(s) in %s? [y/N] ' "${_cl_count}" "${LOG_DIR}"
-        _cl_answer=""
-        read -r _cl_answer || _cl_answer=""
-        case "${_cl_answer}" in
-            y|Y|yes|YES) ;;
-            *)
-                release_lock
-                print_info "Aborted"
-                return 1
-                ;;
-        esac
     fi
 
     _cl_removed=0
@@ -1091,6 +1353,8 @@ Commands:
   restart     Restart the service (accepts the same options as start)
   status      Show service status
               (exit code: 0 running, 1 unhealthy, 3 stopped)
+  ps          List the service process tree (wrapper and all children)
+              (exit code: 0 running, 3 stopped)
   logs        Show the log file (default: whole file)
   clean       Remove log files
   help        Show this help
@@ -1134,11 +1398,13 @@ case "$1" in
         exit $?
         ;;
     stop)
-        do_stop
+        shift
+        do_stop "$@"
         exit $?
         ;;
     shutdown)
-        do_shutdown
+        shift
+        do_shutdown "$@"
         exit $?
         ;;
     restart)
@@ -1151,7 +1417,13 @@ case "$1" in
         exit $?
         ;;
     status)
-        do_status
+        shift
+        do_status "$@"
+        exit $?
+        ;;
+    ps)
+        shift
+        do_ps "$@"
         exit $?
         ;;
     logs)

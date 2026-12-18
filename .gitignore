@@ -1,6 +1,7 @@
 logs/
 *.pid
 .*.pid.lock
+.*.pid.start.*
 .server.lock
 .env
 __pycache__/
