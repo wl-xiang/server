@@ -77,7 +77,7 @@ assert_eq() {
 echo "== start / status / stop (manager shell: ${SERVER_SHELL}) =="
 out=$(srv start -c "python3 test_server.py")
 assert_eq "start succeeds and reports the PID" "0" "$?"
-assert_eq "PID file is created" "1" "([ -f \"${TMP}/server.pid\" ] && echo 1 || echo 0)"
+assert_eq "PID file is created" "1" "$([ -f \"${TMP}/server.pid\" ] && echo 1 || echo 0)"
 
 if command -v setsid >/dev/null 2>&1; then
     assert_eq "process group detected (pgid_valid=1)" "1" "$(meta pgid_valid)"
@@ -123,7 +123,7 @@ case "${out}" in
     *) assert_fail "second start reports the running instance" "already running" "${out}" ;;
 esac
 assert_eq "PID file is unchanged" "${first_pid}" "$(pid_of)"
-assert_eq "live log is not rotated" "0" "([ -f \"${TMP}/logs/server.log.bak.1\" ] && echo 1 || echo 0)"
+assert_eq "live log is not rotated" "0" "$([ -f \"${TMP}/logs/server.log.bak.1\" ] && echo 1 || echo 0)"
 assert_eq "still exactly one service process" "1" "$(services)"
 srv stop >/dev/null
 
@@ -149,7 +149,7 @@ echo "== --no-log discards all output =="
 rm -rf "${TMP}/logs"
 srv start -c "python3 test_server.py" --no-log >/dev/null
 assert_eq "no-log service is running" "1" "$(services)"
-assert_eq "no log file is created" "0" "([ -f \"${TMP}/logs/server.log\" ] && echo 1 || echo 0)"
+assert_eq "no log file is created" "0" "$([ -f \"${TMP}/logs/server.log\" ] && echo 1 || echo 0)"
 srv stop >/dev/null
 assert_eq "no service survives no-log stop" "0" "$(services)"
 
@@ -158,7 +158,7 @@ echo "== --log-rotate starts the service with daily rotation =="
 rm -rf "${TMP}/logs"
 srv start -c "python3 test_server.py" --log-rotate >/dev/null
 assert_eq "log-rotate service is running" "1" "$(services)"
-assert_eq "log file is created" "1" "([ -f \"${TMP}/logs/server.log\" ] && echo 1 || echo 0)"
+assert_eq "log file is created" "1" "$([ -f \"${TMP}/logs/server.log\" ] && echo 1 || echo 0)"
 srv stop >/dev/null
 assert_eq "no service survives log-rotate stop" "0" "$(services)"
 
@@ -169,7 +169,7 @@ srv start -c "python3 test_server.py" >/dev/null
 srv stop >/dev/null
 out=$(srv start -c "python3 test_server.py" -b "echo hook-out; false")
 assert_eq "start fails when BEFORE_COMMAND fails" "1" "$?"
-assert_eq "no backup is created on hook failure" "0" "([ -f \"${TMP}/logs/server.log.bak.1\" ] && echo 1 || echo 0)"
+assert_eq "no backup is created on hook failure" "0" "$([ -f \"${TMP}/logs/server.log.bak.1\" ] && echo 1 || echo 0)"
 if grep -q "hook-out" "${TMP}/logs/server.log" 2>/dev/null; then
     assert_ok "hook output lands in the current log"
 else
