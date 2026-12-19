@@ -176,11 +176,15 @@ LOCK_FILE="${STATE_DIR}/.${PID_FILE_NAME}.lock"
 ENV_START_COMMAND=${START_COMMAND:-}
 ENV_BEFORE_COMMAND=${BEFORE_COMMAND:-}
 ENV_AFTER_COMMAND=${AFTER_COMMAND:-}
+ENV_NO_LOG=${NO_LOG:-}
+ENV_DAILY_ROTATE=${LOG_ROTATE_DAILY:-}
 
 # Command line placeholders (higher priority than the environment).
 CLI_START_COMMAND=""
 CLI_BEFORE_COMMAND=""
 CLI_AFTER_COMMAND=""
+CLI_NO_LOG=0
+CLI_DAILY_ROTATE=0
 
 # -----------------------------------------------------------------------------
 # Output helpers. Colors are only emitted on a TTY (NO_COLOR and TERM=dumb are
@@ -557,6 +561,16 @@ resolve_commands() {
     START_COMMAND=${CLI_START_COMMAND:-${ENV_START_COMMAND}}
     BEFORE_COMMAND=${CLI_BEFORE_COMMAND:-${ENV_BEFORE_COMMAND}}
     AFTER_COMMAND=${CLI_AFTER_COMMAND:-${ENV_AFTER_COMMAND}}
+    NO_LOG=0
+    if [ "${CLI_NO_LOG}" = 1 ] || [ "${ENV_NO_LOG}" = 1 ] || [ "${ENV_NO_LOG}" = true ]; then
+        NO_LOG=1
+    fi
+    DAILY_ROTATE=0
+    if [ "${CLI_DAILY_ROTATE}" = 1 ] || [ "${ENV_DAILY_ROTATE}" = 1 ] || [ "${ENV_DAILY_ROTATE}" = true ]; then
+        DAILY_ROTATE=1
+    fi
+    # Without a log file there is nothing to rotate.
+    [ "${NO_LOG}" = 1 ] && DAILY_ROTATE=0
 }
 
 # Build the script executed by the detached shell. The runner first records its
@@ -567,10 +581,52 @@ resolve_commands() {
 # actual exit status ends up in the log.
 build_runner() {
     # shellcheck disable=SC2016  # this is text for the runner, not for this shell
+    # Runner arguments:
+    #   $1 log target, $2 pid file, $3 daily-rotate flag, $4 backup count
     printf '%s\n' 'printf "%s\n" "$$" > "$2"'
+    printf '%s\n' 'RR_WATCH=""'
+    if [ "${DAILY_ROTATE}" = 1 ]; then
+        cat <<'RUNNER_EOF'
+if [ "$3" = 1 ]; then
+    RR_DATE=$(date +%Y%m%d)
+    rr_rotate() {
+        rr_file=$1; rr_max=$2
+        [ -f "${rr_file}" ] || return 0
+        if [ "${rr_max}" -eq 0 ]; then
+            rm -f "${rr_file}"
+            return 0
+        fi
+        rm -f "${rr_file}.bak.${rr_max}"
+        rr_i=$((rr_max - 1))
+        while [ "${rr_i}" -ge 1 ]; do
+            if [ -f "${rr_file}.bak.${rr_i}" ]; then
+                mv -f "${rr_file}.bak.${rr_i}" "${rr_file}.bak.$((rr_i + 1))"
+            fi
+            rr_i=$((rr_i - 1))
+        done
+        mv -f "${rr_file}" "${rr_file}.bak.1"
+        : > "${rr_file}"
+    }
+    (
+        while :; do
+            sleep 300
+            rr_now=$(date +%Y%m%d)
+            if [ "${rr_now}" != "${RR_DATE}" ]; then
+                rr_rotate "$1" "$4"
+                RR_DATE=${rr_now}
+            fi
+        done
+    ) &
+    RR_WATCH=$!
+fi
+RUNNER_EOF
+    fi
     printf '%s\n' "${START_COMMAND}"
-    printf '%s\n' 'status=$?'
     cat <<'RUNNER_EOF'
+status=$?
+if [ -n "${RR_WATCH}" ]; then
+    kill "${RR_WATCH}" 2>/dev/null
+fi
 printf "\n[manager] service exited with status %s at %s\n" "$status" "$(date "+%Y-%m-%d %H:%M:%S")" >> "$1"
 RUNNER_EOF
 }
@@ -663,9 +719,14 @@ start_service() {
         print_info "Set STATE_DIR to a writable location."
         return 1
     fi
-    if ! ensure_dir "${LOG_DIR}"; then
-        print_error "Error: cannot create log directory: ${LOG_DIR}"
-        return 1
+    if [ "${NO_LOG}" = 1 ]; then
+        LOG_TARGET=/dev/null
+    else
+        LOG_TARGET=${LOG_FILE}
+        if ! ensure_dir "${LOG_DIR}"; then
+            print_error "Error: cannot create log directory: ${LOG_DIR}"
+            return 1
+        fi
     fi
     if [ ! -d "${WORK_DIR}" ]; then
         print_error "Error: WORK_DIR does not exist: ${WORK_DIR}"
@@ -681,23 +742,29 @@ start_service() {
     # BEFORE_COMMAND runs before the log is rotated. Its output is collected in
     # a temporary file: when the hook fails nothing is rotated, so the previous
     # run's log stays where it was, and the hook output is appended to it.
-    _sh_hook_log="${LOG_FILE}.hook.$$"
-    if ! : > "${_sh_hook_log}" 2>/dev/null; then
-        print_error "Error: cannot write to log directory: ${LOG_DIR}"
-        return 1
+    if [ "${NO_LOG}" = 1 ]; then
+        _sh_hook_log=/dev/null
+    else
+        _sh_hook_log="${LOG_FILE}.hook.$$"
+        if ! : > "${_sh_hook_log}" 2>/dev/null; then
+            print_error "Error: cannot write to log directory: ${LOG_DIR}"
+            return 1
+        fi
     fi
     printf '===== %s | start | command: %s =====\n' \
         "$(date '+%Y-%m-%d %H:%M:%S')" "${CMD_SUMMARY}" >> "${_sh_hook_log}"
 
     if ! run_hook before "${BEFORE_COMMAND}" "${_sh_hook_log}"; then
-        cat "${_sh_hook_log}" >> "${LOG_FILE}" 2>/dev/null
+        [ "${NO_LOG}" != 1 ] && cat "${_sh_hook_log}" >> "${LOG_FILE}" 2>/dev/null
         rm -f "${_sh_hook_log}" 2>/dev/null
         print_error "Error: BEFORE_COMMAND failed; server was not started"
         show_log_tail
         return 1
     fi
 
-    if rotate_log; then
+    if [ "${NO_LOG}" = 1 ]; then
+        : # Output is discarded; there is no log file to rotate or truncate.
+    elif rotate_log; then
         if ! : > "${LOG_FILE}" 2>/dev/null; then
             print_error "Error: cannot write log file: ${LOG_FILE}"
             rm -f "${_sh_hook_log}" 2>/dev/null
@@ -711,7 +778,7 @@ start_service() {
             return 1
         fi
     fi
-    cat "${_sh_hook_log}" >> "${LOG_FILE}" 2>/dev/null
+    [ "${NO_LOG}" != 1 ] && cat "${_sh_hook_log}" >> "${LOG_FILE}" 2>/dev/null
     rm -f "${_sh_hook_log}" 2>/dev/null
 
     _ss_runner=$(build_runner)
@@ -727,11 +794,11 @@ start_service() {
 
     # shellcheck disable=SC2094  # the log path is passed as an argument, not read
     if command -v setsid >/dev/null 2>&1; then
-        setsid sh -c "${_ss_runner}" manager "${LOG_FILE}" "${_sh_pid_file}" \
-            >> "${LOG_FILE}" 2>&1 < /dev/null &
+        setsid sh -c "${_ss_runner}" manager "${LOG_TARGET}" "${_sh_pid_file}" \
+            "${DAILY_ROTATE}" "${LOG_MAX_BACKUPS}" >> "${LOG_TARGET}" 2>&1 < /dev/null &
     else
-        nohup sh -c "${_ss_runner}" manager "${LOG_FILE}" "${_sh_pid_file}" \
-            >> "${LOG_FILE}" 2>&1 < /dev/null &
+        nohup sh -c "${_ss_runner}" manager "${LOG_TARGET}" "${_sh_pid_file}" \
+            "${DAILY_ROTATE}" "${LOG_MAX_BACKUPS}" >> "${LOG_TARGET}" 2>&1 < /dev/null &
     fi
     _sh_bg=$!
 
@@ -805,12 +872,16 @@ start_service() {
         fi
     fi
 
-    if ! run_hook after "${AFTER_COMMAND}"; then
+    if ! run_hook after "${AFTER_COMMAND}" "${LOG_TARGET}"; then
         print_warn "Warning: AFTER_COMMAND failed (the server is running)"
     fi
 
     print_success "Server started successfully with PID ${START_PID}"
-    print_info "Log file: ${LOG_FILE}"
+    if [ "${NO_LOG}" = 1 ]; then
+        print_info "Log: discarded (--no-log)"
+    else
+        print_info "Log file: ${LOG_FILE}"
+    fi
     return 0
 }
 
@@ -1006,7 +1077,7 @@ do_status() {
 # recorded in the PID file plus all of its descendants), parents first.
 # -----------------------------------------------------------------------------
 # Prints "<pid> <depth> <state> <ppid> <pgid> <starttime>" for the whole tree
-# rooted at $1. /proc/<pid>/stat is parsed with the same "up to the last ')'"
+# rooted at $1. /proc/<pid>/stat is parsed with the same "up to the last ')'
 # rule as proc_field, so a comm containing spaces or parentheses is safe.
 process_tree() {
     cat /proc/[0-9]*/stat 2>/dev/null | awk -v root="$1" '
@@ -1327,6 +1398,14 @@ parse_start_options() {
                 CLI_AFTER_COMMAND=$2
                 shift 2
                 ;;
+            --no-log)
+                CLI_NO_LOG=1
+                shift
+                ;;
+            --log-rotate)
+                CLI_DAILY_ROTATE=1
+                shift
+                ;;
             -h|--help)
                 show_usage
                 return 2
@@ -1363,6 +1442,8 @@ Start/Restart options:
   -c, --command CMD   Command used to start the service
   -b, --before CMD    Command executed before starting the service
   -a, --after CMD     Command executed after starting the service
+  --no-log            Discard all service output; do not write a log file
+  --log-rotate        Rotate the log daily; backup count reuses LOG_MAX_BACKUPS
 
 Logs options:
   -n, --lines NUM     Number of lines (default: all)
