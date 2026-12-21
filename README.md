@@ -98,6 +98,9 @@ Server process tree (PID: 868183, PGID: 868183, 3 process(es)):
 | `-c, --command CMD` | 设置启动命令 |
 | `-b, --before CMD` | 启动前执行的命令（失败则中止启动） |
 | `-a, --after CMD` | 启动后执行的命令（失败仅告警） |
+| `--no-log` | 不写日志文件，丢弃全部服务输出 |
+| `--log-rotate` | 开启按日滚动（见下文） |
+| `--no-log-rotate` | 关闭按日滚动（覆盖 `.env` 中的 `LOG_ROTATE_DAILY=1`） |
 | `-h, --help` | 显示帮助 |
 
 ### logs 选项
@@ -129,12 +132,12 @@ Server process tree (PID: 868183, PGID: 868183, 3 process(es)):
 | `AFTER_COMMAND` | 可选 | 空 | 启动后执行的命令，失败仅告警 |
 | `HEALTH_COMMAND` | 可选 | 空 | 就绪/健康检查命令，退出 0 视为健康 |
 | `LOG_DIR` | 可选 | `logs` | 日志目录，相对路径基于脚本目录 |
-| `LOG_FILE_NAME` | 可选 | `server.log` | 日志文件名（不能含 `/` 或通配符） |
+| `LOG_FILE_NAME` | 可选 | `server.log` | 日志文件名（不能含 `/`、通配符，也不能是 `.` 或 `..`） |
 | `LOG_MAX_BACKUPS` | 可选 | `2` | 日志备份保留份数；`0` 表示不保留备份；同时用于 `--log-rotate` 每日滚动 |
-| `NO_LOG` | 可选 | `0` | 等价 `--no-log`；为 `1` 时丢弃全部服务输出，不写日志文件 |
-| `LOG_ROTATE_DAILY` | 可选 | `0` | 等价 `--log-rotate`；为 `1` 时按日滚动日志，备份份数复用 `LOG_MAX_BACKUPS` |
+| `NO_LOG` | 可选 | `0` | 等价 `--no-log`；为真值时丢弃全部服务输出，不写日志文件（见下文布尔值约定） |
+| `LOG_ROTATE_DAILY` | 可选 | `0` | 等价 `--log-rotate`；为真值时按日滚动日志，备份份数复用 `LOG_MAX_BACKUPS` |
 | `STATE_DIR` | 可选 | 脚本目录 | PID 文件与锁文件目录，相对路径基于脚本目录 |
-| `PID_FILE_NAME` | 可选 | `server.pid` | PID 文件名（不能含 `/` 或通配符） |
+| `PID_FILE_NAME` | 可选 | `server.pid` | PID 文件名（不能含 `/`、通配符，也不能是 `.` 或 `..`） |
 | `WORK_DIR` | 可选 | 脚本目录 | 服务与钩子的工作目录 |
 | `START_WAIT` | 可选 | `1` | 启动后等待就绪的秒数 |
 | `STOP_TIMEOUT` | 可选 | `30` | SIGTERM 后等待退出的秒数，超时升级为 SIGKILL |
@@ -147,6 +150,10 @@ Server process tree (PID: 868183, PGID: 868183, 3 process(es)):
 3. `.env` 文件最低。
 
 同一个键如果在 shell 中已经导出且非空，`.env` 不会覆盖它（符合常见 dotenv 约定）。空值视为未设置。
+
+### 布尔值约定
+
+`NO_LOG` 与 `LOG_ROTATE_DAILY` 接受 `1` / `true` / `yes` / `on`（不区分大小写）作为真值，其余值视为关闭。命令行开关优先级最高：`--log-rotate` 可强制开启，`--no-log-rotate` 可强制关闭（覆盖 `.env`）。`NO_LOG=1` 时按日滚动自动失效。
 
 ### `.env` 语法
 
@@ -188,13 +195,15 @@ HEALTH_COMMAND=python3 ./healthcheck.py 8080
 
 ### 不写日志（`--no-log`）
 
-服务已经稳定、不需要排查时，`start`/`restart` 加 `--no-log`（或 `.env` 设 `NO_LOG=1`）：服务输出、钩子输出和管理器生命周期标记全部写入 `/dev/null`，不创建日志目录与日志文件。该模式下 `--log-rotate` 自动失效。
+服务已经稳定、不需要排查时，`start`/`restart` 加 `--no-log`（或 `.env` 设 `NO_LOG=1`）：服务输出、钩子输出和管理器生命周期标记全部写入 `/dev/null`，不创建日志目录与日志文件。该模式下 `--log-rotate` 自动失效，`stop` 也不会向历史遗留的日志文件追加停止标记。
 
 ### 按日滚动（`--log-rotate`）
 
-`start`/`restart` 加 `--log-rotate`（或 `.env` 设 `LOG_ROTATE_DAILY=1`）后，内置监视进程每 5 分钟检查一次日期；跨天时复用现有滑动窗口把当前日志改为 `.bak.1`、旧备份顺延，备份份数仍由 `LOG_MAX_BACKUPS` 控制。
+`start`/`restart` 加 `--log-rotate`（或 `.env` 设 `LOG_ROTATE_DAILY=1`）后，内置监视进程每 5 分钟检查一次日期；跨天时复用现有滑动窗口归档当前日志为 `.bak.1`、旧备份顺延，备份份数仍由 `LOG_MAX_BACKUPS` 控制。`.env` 开启后可用 `--no-log-rotate` 在命令行关闭。
 
-> 说明：被托管的业务命令持有打开的日志文件描述符，滚动改名后其输出仍写入旧文件（备份）；若要求滚动后继续写入新文件，需要业务命令收到信号后自行重开日志。本选项只做文件级按日归档，不替代按大小切割。
+滚动采用 **copytruncate**：先把当前日志复制为 `.bak.1`，再将当前文件截断为空。业务命令持有打开的日志文件描述符，这种方式保证滚动后输出继续写入当前文件（与 `logrotate copytruncate` 语义一致）；复制失败时跳过截断与归档，宁可少归档也不丢日志。截断后会写入一行轮转标记，便于定位归档边界。
+
+> 说明：copytruncate 在复制与截断之间极小概率会丢失少量并发写入的行（与 `logrotate` 相同的固有取舍）；对完整性要求高的服务建议业务侧自行切割。本选项只做文件级按日归档，不限制单次运行期间的日志大小。
 
 ### 日志内容约定
 
@@ -204,12 +213,15 @@ HEALTH_COMMAND=python3 ./healthcheck.py 8080
 ===== 2026-10-21 10:00:00 | start | command: python3 app.py =====
 ===== [before hook] 2026-10-21 10:00:01 =====
 ...服务输出...
+===== [manager] log rotated to logs/server.log.bak.1 at 2026-10-22 00:04:12 =====
+...滚动后的服务输出...
 [manager] service exited with status 1 at 2026-10-21 10:05:33
 [manager] service stopped by manager (SIGTERM) at 2026-10-21 10:10:02
 ```
 
 - `service exited with status N`：服务自行退出（崩溃/正常结束）。
-- `service stopped by manager (...)`：由 `stop`/`shutdown` 停止，括号内为最终信号。
+- `service stopped by manager (...)`：由 `stop`/`shutdown` 停止，括号内为最终信号（`--no-log` 模式下不写入）。
+- `log rotated to ...`：按日滚动把当前日志归档为 `.bak.1` 并截断（`--log-rotate` 模式下出现）。
 
 ### 清理日志
 
@@ -218,11 +230,11 @@ HEALTH_COMMAND=python3 ./healthcheck.py 8080
 ./server clean -y          # 直接删除
 ```
 
-> 服务运行时禁止清理；清理动作与启动/停止共用互斥锁，不会与启动竞态。
+> 服务运行时禁止清理；清理动作与启动/停止共用互斥锁，不会与启动竞态。除了当前日志与 `.bak.N` 备份，`clean` 也会移除启动中断可能残留的 `server.log.hook.*` 临时文件。
 
 ### 长跑服务的日志增长
 
-`--log-rotate` 只解决按天切割，不限制单次运行期间的日志大小。需要按大小切割、或业务命令无法自行重开日志时，仍建议配合系统 `logrotate` 使用 `copytruncate`（服务以 `>>` 追加写，兼容该模式），或自行控制日志输出量。
+`--log-rotate` 只解决按天切割，不限制单次运行期间的日志大小。需要按大小切割时，建议配合系统 `logrotate` 使用 `copytruncate` 模式（内置滚动即为此语义，服务以 `>>` 追加写，两者兼容），或自行控制日志输出量。
 
 ## 进程管理说明
 
@@ -236,6 +248,8 @@ HEALTH_COMMAND=python3 ./healthcheck.py 8080
 6. 检查失败时杀掉整个进程组、删除 PID 文件并回显日志尾部。
 
 `START_WAIT=0` 时仍会做一次存活检查。配置 `HEALTH_COMMAND` 时，它作为就绪门禁：超时未通过则启动失败。
+
+> 包装 shell 把 `$1`–`$4` 保留给内部参数（日志目标、PID 文件路径等），因此 `START_COMMAND` 不应依赖位置参数；需要传参时请使用环境变量或在命令中显式写出。
 
 ### 停止
 

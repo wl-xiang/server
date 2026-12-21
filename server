@@ -185,6 +185,7 @@ CLI_BEFORE_COMMAND=""
 CLI_AFTER_COMMAND=""
 CLI_NO_LOG=0
 CLI_DAILY_ROTATE=0
+CLI_NO_ROTATE=0
 
 # -----------------------------------------------------------------------------
 # Output helpers. Colors are only emitted on a TTY (NO_COLOR and TERM=dumb are
@@ -234,7 +235,7 @@ _validate_uint() {
 
 _validate_file_name() {
     case "$2" in
-        ''|*/*)
+        ''|*/*|.|..)
             print_error "Error: $1 must be a plain file name, got: '$2'"
             return 1
             ;;
@@ -556,21 +557,36 @@ run_health() {
 # -----------------------------------------------------------------------------
 # Command resolution
 # -----------------------------------------------------------------------------
+# Boolean environment values are accepted case-insensitively (1/true/yes/on).
+_is_true() {
+    case "$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')" in
+        1|true|yes|on) return 0 ;;
+    esac
+    return 1
+}
+
 # Precedence: command line > environment / .env (empty values are ignored).
 resolve_commands() {
     START_COMMAND=${CLI_START_COMMAND:-${ENV_START_COMMAND}}
     BEFORE_COMMAND=${CLI_BEFORE_COMMAND:-${ENV_BEFORE_COMMAND}}
     AFTER_COMMAND=${CLI_AFTER_COMMAND:-${ENV_AFTER_COMMAND}}
     NO_LOG=0
-    if [ "${CLI_NO_LOG}" = 1 ] || [ "${ENV_NO_LOG}" = 1 ] || [ "${ENV_NO_LOG}" = true ]; then
+    if [ "${CLI_NO_LOG}" = 1 ] || _is_true "${ENV_NO_LOG}"; then
         NO_LOG=1
     fi
     DAILY_ROTATE=0
-    if [ "${CLI_DAILY_ROTATE}" = 1 ] || [ "${ENV_DAILY_ROTATE}" = 1 ] || [ "${ENV_DAILY_ROTATE}" = true ]; then
+    if [ "${CLI_DAILY_ROTATE}" = 1 ] || _is_true "${ENV_DAILY_ROTATE}"; then
         DAILY_ROTATE=1
     fi
+    # Explicit CLI flags always win over the environment.
+    if [ "${CLI_NO_ROTATE}" = 1 ]; then
+        DAILY_ROTATE=0
+    fi
     # Without a log file there is nothing to rotate.
-    [ "${NO_LOG}" = 1 ] && DAILY_ROTATE=0
+    if [ "${NO_LOG}" = 1 ]; then
+        DAILY_ROTATE=0
+    fi
+    return 0
 }
 
 # Build the script executed by the detached shell. The runner first records its
@@ -604,8 +620,16 @@ if [ "$3" = 1 ]; then
             fi
             rr_i=$((rr_i - 1))
         done
-        mv -f "${rr_file}" "${rr_file}.bak.1"
+        # Copy + truncate: the service still writes to the already-open fd of
+        # the current file, so renaming it would send every later line into
+        # .bak.1 and leave the current file empty. On copy failure the current
+        # file is kept intact (archiving is skipped, nothing is lost).
+        if ! cp -f "${rr_file}" "${rr_file}.bak.1" 2>/dev/null; then
+            return 0
+        fi
         : > "${rr_file}"
+        printf '\n===== [manager] log rotated to %s.bak.1 at %s =====\n' \
+            "${rr_file}" "$(date '+%Y-%m-%d %H:%M:%S')" >> "${rr_file}"
     }
     (
         while :; do
@@ -906,6 +930,14 @@ do_start() {
 stop_service() {
     _sc_mode=$1
 
+    # NO_LOG may come from resolve_commands (restart path) or straight from the
+    # environment/.env (stop/shutdown path); honor it in both cases so that a
+    # stop never appends markers to an unrelated leftover log file.
+    _sc_no_log=0
+    if [ "${NO_LOG:-}" = 1 ] || _is_true "${ENV_NO_LOG}"; then
+        _sc_no_log=1
+    fi
+
     if ! check_pid; then
         print_info "Server is not running"
         rm -f "${PID_FILE}" 2>/dev/null
@@ -959,7 +991,7 @@ stop_service() {
     fi
 
     rm -f "${PID_FILE}" 2>/dev/null
-    if [ -f "${LOG_FILE}" ]; then
+    if [ "${_sc_no_log}" != 1 ] && [ -f "${LOG_FILE}" ]; then
         printf '[manager] service stopped by manager (%s) at %s\n' \
             "${_sc_sig}" "$(date '+%Y-%m-%d %H:%M:%S')" >> "${LOG_FILE}" 2>/dev/null
     fi
@@ -1245,10 +1277,11 @@ do_log() {
     fi
 }
 
-# Number of log files that "clean" would remove (current log + backups).
+# Number of log files that "clean" would remove: current log, rotated backups
+# and ".hook.<pid>" temporary files left behind by an interrupted start.
 count_log_files() {
     _clf_n=0
-    for _clf_file in "${LOG_FILE}" "${LOG_FILE}".bak.*; do
+    for _clf_file in "${LOG_FILE}" "${LOG_FILE}".bak.* "${LOG_FILE}".hook.*; do
         if [ -f "${_clf_file}" ]; then
             _clf_n=$((_clf_n + 1))
         fi
@@ -1302,7 +1335,7 @@ do_clean() {
     fi
 
     if [ "${_cl_dry}" = 1 ]; then
-        for _cl_file in "${LOG_FILE}" "${LOG_FILE}".bak.*; do
+        for _cl_file in "${LOG_FILE}" "${LOG_FILE}".bak.* "${LOG_FILE}".hook.*; do
             if [ -f "${_cl_file}" ]; then
                 print_info "would remove: ${_cl_file}"
             fi
@@ -1346,7 +1379,7 @@ do_clean() {
 
     _cl_removed=0
     _cl_failed=0
-    for _cl_file in "${LOG_FILE}" "${LOG_FILE}".bak.*; do
+    for _cl_file in "${LOG_FILE}" "${LOG_FILE}".bak.* "${LOG_FILE}".hook.*; do
         if [ -f "${_cl_file}" ]; then
             if rm -f "${_cl_file}" 2>/dev/null; then
                 _cl_removed=$((_cl_removed + 1))
@@ -1406,6 +1439,10 @@ parse_start_options() {
                 CLI_DAILY_ROTATE=1
                 shift
                 ;;
+            --no-log-rotate)
+                CLI_NO_ROTATE=1
+                shift
+                ;;
             -h|--help)
                 show_usage
                 return 2
@@ -1444,6 +1481,7 @@ Start/Restart options:
   -a, --after CMD     Command executed after starting the service
   --no-log            Discard all service output; do not write a log file
   --log-rotate        Rotate the log daily; backup count reuses LOG_MAX_BACKUPS
+  --no-log-rotate     Disable daily rotation (overrides LOG_ROTATE_DAILY)
 
 Logs options:
   -n, --lines NUM     Number of lines (default: all)
