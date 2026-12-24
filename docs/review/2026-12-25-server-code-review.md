@@ -452,7 +452,7 @@ PID 文件已经记录 `cmd=...`，但 `restart` 仍要求当前环境/`.env`/CL
 | 17 | 提取 `list_clean_files`/`state_set`/`run_with_timeout`/`_dir_usable` 等辅助；修正 `.env` 引号剥离与告警；其余 POSIX 无 `local` 的全局变量风格保留并在文档说明 | shellcheck 0 提示；.env 边界测试通过 |
 | 18 | runner 改为写入 `STATE_DIR` 下 0600 临时脚本，不再通过 `sh -c` 多行 argv；业务命令子 shell 隔离 `RR_WATCH`/位置参数；启动后删除 runner 文件 | `ps` 不再暴露 runner 文本；长命令不受 ARG_MAX 限制 |
 | 19 | 新增 `stop --force/--timeout`；`shutdown` 保留为强制停止别名；`-h` 直接退出 0；`clean` 取消返回 0；新增 `status --json/--quiet/--no-health`、`logs --all/-b`、`health`、`version`、`reload`、`start --foreground` | 新增断言全部通过 |
-| 20 | 修复 shellcheck 注释与测试 `SC2086`；新增 `.github/workflows/ci.yml`（dash/bash/busybox + shellcheck + unit verify）；测试增加 `wait_services` 并扩展到 95 断言 | `shellcheck` 0 提示；CI 配置完成 |
+| 20 | 修复 shellcheck 注释（`start_abort` 同时禁用 `SC2317,SC2329`，兼容新旧版本）与测试 `SC2086`；新增 `.github/workflows/ci.yml`（dash/bash/busybox + shellcheck + unit verify）；测试增加 `wait_services` 并扩展到 95 断言 | `shellcheck` 0 提示；CI 配置完成 |
 | 21 | 重写 README 与 `.env.example`，同步全部命令/选项/配置/安全/兼容性/已知限制；更新本报告状态 | 文档与实现一致 |
 | 22 | `install` 通过 `server config` 动态渲染 `TimeoutStartSec`/`TimeoutStopSec`；新增 `uninstall`、`--version`、`--unit-name`（多实例 unit 名）；保留 lingering 提示 | 动态超时渲染测试、`--unit-name` 测试通过 |
 
@@ -464,7 +464,7 @@ PID 文件已经记录 `cmd=...`，但 `restart` 仍要求当前环境/`.env`/CL
 ### 第二轮验证记录
 
 - `sh -n` / `bash -n`：`server`、`install`、`tests/run.sh` 通过；
-- `shellcheck -s sh server install`：0 条提示；`shellcheck -s sh -e SC2317 tests/run.sh`：0 条提示；
+- `shellcheck -s sh server install`：0 条提示；`shellcheck -s sh -e SC2317 server install tests/run.sh`：0 条提示（含 CI 新版 shellcheck 的 `SC2329`）；
 - 渲染后的 `server.service` 经 `systemd-analyze verify` 校验通过；
 - `sh tests/run.sh` 与 `SHELL=bash sh tests/run.sh`：各 **95 通过、0 失败**；
 - 探针复现并验证：`exec` watcher 清理、孤儿进程组 `status/ps/stop`、`pgid=1` 篡改安全、`AUTO_RESTART`、日志大小滚动、`--set/--env-file/--instance/--log`、`flock` 等待、`HIDE_COMMAND`、JSON 转义、`clean --state`。

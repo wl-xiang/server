@@ -1142,7 +1142,7 @@ verify_start() {
 }
 
 # Called when the manager receives INT/TERM while a start is in progress.
-# shellcheck disable=SC2317  # invoked indirectly through a signal trap
+# shellcheck disable=SC2317,SC2329  # invoked indirectly through a signal trap
 start_abort() {
     _sa_code=$1
     trap - INT TERM
