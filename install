@@ -48,6 +48,7 @@ SERVER="${SCRIPT_DIR}/server"
 UNIT_TEMPLATE="${SCRIPT_DIR}/server.service"
 UNIT_NAME="server.service"
 UNIT_MARKER='# Managed by the server manager install script'
+INSTALL_VERSION="1.2.0"
 
 print_info()    { printf '%s\n' "$*"; }
 print_success() { printf '%s\n' "$*"; }
@@ -61,6 +62,7 @@ Usage: $0 [options] <enable|disable|status|help>
 Commands:
   enable      Install/refresh server.service and enable it at boot
   disable     Disable boot autostart and remove the installed unit
+  uninstall   Alias for disable
   status      Show unit installation, enablement and active state
   help        Show this help
 
@@ -68,9 +70,12 @@ Options:
   --system        Install as a system unit (/etc/systemd/system)
   --user          Install as a user unit (~/.config/systemd/user)
   --unit-dir DIR  Override the unit directory (useful for tests)
+  --unit-name NAME
+                  Use NAME.service instead of server.service (multi-instance)
   --now           With enable: also start the service
   --stop          With disable: also stop the service
   --dry-run, -n   Show what would be done without changing anything
+  --version, -V   Show version and exit
   -h, --help      Show this help
 
 Default mode: --system when run as root, --user otherwise.
@@ -80,6 +85,7 @@ EOF
 
 MODE=""
 UNIT_DIR=""
+UNIT_NAME_OPT=""
 NOW=0
 STOP=0
 DRY_RUN=0
@@ -107,6 +113,18 @@ while [ $# -gt 0 ]; do
             UNIT_DIR=${1#*=}
             shift
             ;;
+        --unit-name)
+            if [ $# -lt 2 ]; then
+                print_error "$1 requires a name"
+                exit 1
+            fi
+            UNIT_NAME_OPT=$2
+            shift 2
+            ;;
+        --unit-name=*)
+            UNIT_NAME_OPT=${1#*=}
+            shift
+            ;;
         --now)
             NOW=1
             shift
@@ -123,7 +141,11 @@ while [ $# -gt 0 ]; do
             show_usage
             exit 0
             ;;
-        enable|disable|status|help)
+        --version|-V)
+            printf 'server manager installer %s\n' "${INSTALL_VERSION}"
+            exit 0
+            ;;
+        enable|disable|uninstall|status|help)
             if [ -n "${COMMAND}" ]; then
                 print_error "unexpected command: $1"
                 exit 1
@@ -169,6 +191,19 @@ if [ -z "${UNIT_DIR}" ]; then
     fi
 fi
 
+if [ -n "${UNIT_NAME_OPT}" ]; then
+    case "${UNIT_NAME_OPT}" in
+        */*|*' '*|*'	'*|'')
+            print_error "invalid unit name: '${UNIT_NAME_OPT}'"
+            exit 1
+            ;;
+    esac
+    case "${UNIT_NAME_OPT}" in
+        *.service) UNIT_NAME=${UNIT_NAME_OPT} ;;
+        *) UNIT_NAME="${UNIT_NAME_OPT}.service" ;;
+    esac
+fi
+
 UNIT_FILE="${UNIT_DIR}/${UNIT_NAME}"
 
 if [ "${MODE}" = "system" ]; then
@@ -188,27 +223,39 @@ render_unit() {
     sed -e "s|@INSTALL_DIR@|${_ru_dir_esc}|g" \
         -e "s|@PID_FILE@|${_ru_pid_esc}|g" \
         -e "s|@WANTED_BY@|${WANTED_BY}|g" \
+        -e "s|@TIMEOUT_START_SEC@|${UNIT_START_TIMEOUT}|g" \
+        -e "s|@TIMEOUT_STOP_SEC@|${UNIT_STOP_TIMEOUT}|g" \
         "${UNIT_TEMPLATE}"
 }
 
-resolve_pid_file() {
+resolve_config() {
     if [ ! -x "${SERVER}" ]; then
         print_error "${SERVER} is not executable"
         return 1
     fi
     _rpf_path=${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
-    _rpf_out=$(cd "${SCRIPT_DIR}" && env -i PATH="${_rpf_path}" "${SERVER}" paths) || {
-        print_error "failed to resolve paths via '${SERVER} paths' (check .env)"
+    _rpf_out=$(cd "${SCRIPT_DIR}" && env -i PATH="${_rpf_path}" "${SERVER}" config) || {
+        print_error "failed to resolve configuration via '${SERVER} config' (check .env)"
         return 1
     }
-    PID_FILE=$(printf '%s\n' "${_rpf_out}" | sed -n 's/^PID_FILE=//p')
+    PID_FILE=$(printf '%s\n' "${_rpf_out}" | sed -n 's/^PID_FILE=//p' | head -n 1)
     case "${PID_FILE}" in
         /*) ;;
         *)
-            print_error "could not determine PID_FILE from '${SERVER} paths'"
+            print_error "could not determine PID_FILE from '${SERVER} config'"
             return 1
             ;;
     esac
+    _rc_stop=$(printf '%s\n' "${_rpf_out}" | sed -n 's/^STOP_TIMEOUT=//p' | head -n 1)
+    _rc_start=$(printf '%s\n' "${_rpf_out}" | sed -n 's/^START_WAIT=//p' | head -n 1)
+    _rc_health=$(printf '%s\n' "${_rpf_out}" | sed -n 's/^HEALTH_TIMEOUT=//p' | head -n 1)
+    case "${_rc_stop}" in ''|*[!0-9]*) _rc_stop=30 ;; esac
+    case "${_rc_start}" in ''|*[!0-9]*) _rc_start=1 ;; esac
+    case "${_rc_health}" in ''|*[!0-9]*) _rc_health=5 ;; esac
+    UNIT_STOP_TIMEOUT=$((_rc_stop + 15))
+    [ "${UNIT_STOP_TIMEOUT}" -ge 15 ] || UNIT_STOP_TIMEOUT=15
+    UNIT_START_TIMEOUT=$((_rc_start + _rc_health + 60))
+    [ "${UNIT_START_TIMEOUT}" -ge 60 ] || UNIT_START_TIMEOUT=60
     return 0
 }
 
@@ -254,7 +301,7 @@ do_enable() {
         print_error "template not found: ${UNIT_TEMPLATE}"
         return 1
     fi
-    resolve_pid_file || return 1
+    resolve_config || return 1
 
     if [ -f "${UNIT_FILE}" ] && ! grep -qF "${UNIT_MARKER}" "${UNIT_FILE}" 2>/dev/null; then
         print_error "${UNIT_FILE} exists and is not managed by this script"
@@ -402,7 +449,7 @@ case "${COMMAND}" in
         do_enable
         exit $?
         ;;
-    disable)
+    disable|uninstall)
         do_disable
         exit $?
         ;;

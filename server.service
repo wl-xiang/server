@@ -1,7 +1,7 @@
 # Managed by the server manager install script (./install enable).
-# Re-run ./install enable after changing the install directory, STATE_DIR or
-# PID_FILE_NAME so the rendered paths stay in sync. The @...@ placeholders
-# below are filled in by ./install with absolute paths.
+# Re-run ./install enable after changing the install directory, STATE_DIR,
+# PID_FILE_NAME or timeout settings so the rendered values stay in sync.
+# The @...@ placeholders are filled in by ./install.
 
 [Unit]
 Description=Server Manager service (@INSTALL_DIR@)
@@ -13,10 +13,9 @@ PIDFile=@PID_FILE@
 WorkingDirectory=@INSTALL_DIR@
 ExecStart="@INSTALL_DIR@/server" start
 ExecStop="@INSTALL_DIR@/server" stop
-# The manager stops gracefully within STOP_TIMEOUT (30s default) and then
-# escalates to SIGKILL; leave systemd enough headroom to finish that.
-TimeoutStartSec=120
-TimeoutStopSec=90
+# Derived from START_WAIT/HEALTH_TIMEOUT and STOP_TIMEOUT by ./install.
+TimeoutStartSec=@TIMEOUT_START_SEC@
+TimeoutStopSec=@TIMEOUT_STOP_SEC@
 Restart=on-failure
 RestartSec=5
 

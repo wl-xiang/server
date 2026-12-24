@@ -1,7 +1,11 @@
 logs/
 *.pid
+*.pid.tmp.*
 .*.pid.lock
 .*.pid.start.*
+.*.pid.runner.*
+.*.pid.exit
+.*.pid.state
 .server.lock
 .env
 __pycache__/

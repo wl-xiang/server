@@ -1,12 +1,13 @@
 # Server Manager 深度代码审查与 systemd 集成
 
 - 审查日期：2026-12-25
-- 审查范围：`server`（约 1570 行 POSIX sh）、`test_server.py`、`tests/run.sh`、`README.md`、`.env.example`；本次新增 `install`、`server.service`
+- 审查范围：`server`、`test_server.py`、`tests/run.sh`、`README.md`、`.env.example`、`install`、`server.service`
 - 审查基线：`ba046ae`（工作区初始干净）
 - 审查方式：逐行通读 + `shellcheck -s sh` + `sh/dash/bash -n` + 临时目录实证探针（不改动被审代码）+ `systemd-analyze verify`
-- 结论：脚本主体质量仍然较高（原子锁、PID 复用防护、进程组信号、日志 copytruncate、钩子与启动校验都比较扎实），但存在 **1 个已修复的 P1 退出码缺陷、3 个未修复 P1、多个 P2/P3**；作为可执行/项目入口管理脚本，还缺少配置自检、reload、停机钩子、健康检查超时、日志体积治理、状态机可观测性等必要能力。本次已补齐 systemd 开机自启（`server.service` + `install enable/disable`）及配套的 `server paths`。
+- 结论：**首轮发现的问题已在第二轮全部修复**（含 4 个 P1、12 个 P2、7 个 P3/系统集成项），并补齐了配置自检、reload、停机/退出钩子、健康检查超时、日志大小/年龄治理、状态机可观测性、全量 CLI 覆盖、CI 等能力。问题详情保留首轮原始描述，修复状态见目录表与文末「第二轮修复记录」。
+- 修复日期：2026-12-25（第二轮）
 
-> 本次对 `server` 的功能性改动只有两处：`build_runner` 透传业务退出码（systemd `Restart=on-failure` 的前提）与新增只读命令 `paths`；其余问题保留在报告中供后续迭代。
+> 首轮对 `server` 的功能性改动为 `build_runner` 透传退出码与新增 `paths`；第二轮在此基础上继续完成了全部修复。
 
 ---
 
@@ -15,27 +16,27 @@
 | 编号 | 级别 | 类别 | 位置 | 问题 | 状态 |
 |------|------|------|------|------|------|
 | 1 | P1 | 正确性 | `server:598-660` | 包装进程吞掉业务退出码，supervisor 无法识别崩溃 | 已修复 |
-| 2 | P1 | 正确性 | `server:598-660` | `START_COMMAND` 内联执行，`exec`/`exit` 绕过收尾，日滚动 watcher 泄漏 | 待修 |
-| 3 | P1 | 安全/正确性 | `server:343-375`、`465-474` | 持久化 `pgid` 未校验，损坏的 PID 文件可触发 `kill -- -1` | 待修 |
-| 4 | P1 | 健壮性 | `server:552-555`、`672-697`、`1080` | `HEALTH_COMMAND` 无超时，`start`/`status` 可永久挂起 | 待修 |
-| 5 | P2 | 并发 | `server:417-451` | 陈旧锁删除存在 TOCTOU，且冲突时不等待直接失败 | 待修 |
-| 6 | P2 | 健壮性 | `server:837-856` | 等待 runner 上报 PID 是 500 次无 sleep 忙等 + 1s 兜底，重载下可能孤儿化 | 待修 |
-| 7 | P2 | 正确性 | `server:343-375`、`933-948` | 只看包装 PID；包装进程死后业务子进程失联且 PID 文件被删 | 待修 |
-| 8 | P2 | 设计 | `server:377-388`、`933-1000` | 运行时状态（NO_LOG/日志路径）不持久化，stop 可能写错日志 | 待修 |
-| 9 | P2 | 正确性 | `server:226-234`、`508-524` | 无符号整数允许前导零，`LOG_MAX_BACKUPS=08` 二次启动报 `Illegal number` | 待修 |
-| 10 | P2 | 设计/文档 | `server:569-590`、`1080`、`1175`、`1241`、`README.md:150` | CLI 只能覆盖部分配置；`status/ps/logs` 跳过 `validate_config`；文档声称“所有参数可命令行设置” | 待修 |
-| 11 | P2 | 可移植性 | `server:282-300` | `kill -0` 对他人进程返回 EPERM 非零，hidepid 回退只对同用户有效 | 待修 |
-| 12 | P2 | 安全/体验 | `server:1312-1419` | 非交互环境 `clean` 不经确认直接删除；崩溃残留临时文件不清理 | 待修 |
-| 13 | P2 | 安全 | `server:51-125`、`377-388`、`781-783` | `.env` 可覆盖 `PATH/IFS` 等管理器自身环境；命令与日志默认权限过宽 | 待修 |
-| 14 | P2 | 健壮性 | `server:1283-1290` | `logs -f` 用 `\|\|` 回退，`tail -F` 运行期失败/中断会再起一个 `tail -f` | 待修 |
-| 15 | P2 | 健壮性 | `server:720-808` | `START_COMMAND` 语法错误在钩子与日志轮转之后才暴露，缺少 preflight | 待修 |
-| 16 | P2 | 体验 | `server:1042-1075` | `restart` 强制要求重新提供 `START_COMMAND`，不利用 PID 文件里的 `cmd` | 待修 |
-| 17 | P3 | 可维护性 | 多处 | 自定义 `.env` 解析器、滚动逻辑、路径解析、等待循环、glob 循环重复；全局变量靠前缀隔离 | 待修 |
-| 18 | P3 | 可维护性 | `server:598-660`、`1134-1220` | runner 以多行 `sh -c` 形式进入 argv，`ps` 可读、受 ARG_MAX 限制、`RR_WATCH` 可被业务命令覆盖 | 待修 |
-| 19 | P3 | 接口一致性 | `server:933-1075`、`1480` | `shutdown` 语义易误解；无 `stop --force`；`-h` 内部返回 2；`clean` 取消返回 1 | 待修 |
-| 20 | P3 | 工程化 | `tests/run.sh`、仓库根 | 无 CI；shellcheck 存在信息级噪音；测试对进程启动时序敏感（本次已加等待） | 部分修复 |
-| 21 | P3 | 文档 | `README.md` | `ps` 示例与实际输出不一致（本次已修正）；其他已知限制描述可继续同步 | 部分修复 |
-| 22 | P3 | 系统集成 | `install`、`server.service` | 固定 90s `TimeoutStopSec`、单实例 unit 名、用户级 unit 依赖 lingering | 已知取舍 |
+| 2 | P1 | 正确性 | `server:598-660` | `START_COMMAND` 内联执行，`exec`/`exit` 绕过收尾，日滚动 watcher 泄漏 | 已修复 |
+| 3 | P1 | 安全/正确性 | `server:343-375`、`465-474` | 持久化 `pgid` 未校验，损坏的 PID 文件可触发 `kill -- -1` | 已修复 |
+| 4 | P1 | 健壮性 | `server:552-555`、`672-697`、`1080` | `HEALTH_COMMAND` 无超时，`start`/`status` 可永久挂起 | 已修复 |
+| 5 | P2 | 并发 | `server:417-451` | 陈旧锁删除存在 TOCTOU，且冲突时不等待直接失败 | 已修复 |
+| 6 | P2 | 健壮性 | `server:837-856` | 等待 runner 上报 PID 是 500 次无 sleep 忙等 + 1s 兜底，重载下可能孤儿化 | 已修复 |
+| 7 | P2 | 正确性 | `server:343-375`、`933-948` | 只看包装 PID；包装进程死后业务子进程失联且 PID 文件被删 | 已修复 |
+| 8 | P2 | 设计 | `server:377-388`、`933-1000` | 运行时状态（NO_LOG/日志路径）不持久化，stop 可能写错日志 | 已修复 |
+| 9 | P2 | 正确性 | `server:226-234`、`508-524` | 无符号整数允许前导零，`LOG_MAX_BACKUPS=08` 二次启动报 `Illegal number` | 已修复 |
+| 10 | P2 | 设计/文档 | `server:569-590`、`1080`、`1175`、`1241`、`README.md:150` | CLI 只能覆盖部分配置；`status/ps/logs` 跳过 `validate_config`；文档声称“所有参数可命令行设置” | 已修复 |
+| 11 | P2 | 可移植性 | `server:282-300` | `kill -0` 对他人进程返回 EPERM 非零，hidepid 回退只对同用户有效 | 已修复 |
+| 12 | P2 | 安全/体验 | `server:1312-1419` | 非交互环境 `clean` 不经确认直接删除；崩溃残留临时文件不清理 | 已修复 |
+| 13 | P2 | 安全 | `server:51-125`、`377-388`、`781-783` | `.env` 可覆盖 `PATH/IFS` 等管理器自身环境；命令与日志默认权限过宽 | 已修复 |
+| 14 | P2 | 健壮性 | `server:1283-1290` | `logs -f` 用 `\|\|` 回退，`tail -F` 运行期失败/中断会再起一个 `tail -f` | 已修复 |
+| 15 | P2 | 健壮性 | `server:720-808` | `START_COMMAND` 语法错误在钩子与日志轮转之后才暴露，缺少 preflight | 已修复 |
+| 16 | P2 | 体验 | `server:1042-1075` | `restart` 强制要求重新提供 `START_COMMAND`，不利用 PID 文件里的 `cmd` | 已修复 |
+| 17 | P3 | 可维护性 | 多处 | 自定义 `.env` 解析器、滚动逻辑、路径解析、等待循环、glob 循环重复；全局变量靠前缀隔离 | 已修复（保留 POSIX 前缀风格） |
+| 18 | P3 | 可维护性 | `server:598-660`、`1134-1220` | runner 以多行 `sh -c` 形式进入 argv，`ps` 可读、受 ARG_MAX 限制、`RR_WATCH` 可被业务命令覆盖 | 已修复 |
+| 19 | P3 | 接口一致性 | `server:933-1075`、`1480` | `shutdown` 语义易误解；无 `stop --force`；`-h` 内部返回 2；`clean` 取消返回 1 | 已修复 |
+| 20 | P3 | 工程化 | `tests/run.sh`、仓库根 | 无 CI；shellcheck 存在信息级噪音；测试对进程启动时序敏感（本次已加等待） | 已修复 |
+| 21 | P3 | 文档 | `README.md` | `ps` 示例与实际输出不一致（本次已修正）；其他已知限制描述可继续同步 | 已修复 |
+| 22 | P3 | 系统集成 | `install`、`server.service` | 固定 90s `TimeoutStopSec`、单实例 unit 名、用户级 unit 依赖 lingering | 已修复 |
 
 ---
 
@@ -423,3 +424,47 @@ PID 文件已经记录 `cmd=...`，但 `restart` 仍要求当前环境/`.env`/CL
 2. **短期**：锁实现（#5）、runner PID 上报轮询（#6）、实例状态持久化（#8）、整数校验（#9）、`clean` 非交互保护（#12）。
 3. **中期**：`configtest/doctor`、`reload`、停机钩子、`stop --force/--timeout`、日志大小滚动与 `status --json`。
 4. **长期**：`--env-file`/多实例、`server@.service`、CI 矩阵与发布流程、安全基线（权限/脱敏/保留环境变量）。
+
+---
+
+## 六、第二轮修复记录（2026-12-25）
+
+首轮列出的 #1–#22 已全部处理，并补齐了「三、缺失能力」中的主要运维能力。
+
+| 编号 | 修复内容 | 验证 |
+|------|----------|------|
+| 1 | 已在首轮增加 `exit "$status"`；本轮保持并补充测试（退出码/状态文件） | 95 断言通过 |
+| 2 | 业务命令在子 shell 中执行并 `set --`；watcher 增加 TERM/EXIT trap 清理 `sleep` 子进程 | `exec sleep 2 --log-rotate` 探针：退出后无残留 watcher/进程组 |
+| 3 | `check_pid` 校验 `pgid` 为 >1 数字；优先使用 `/proc` 观察到的真实进程组；`signal_target` 再做防御性校验 | 篡改 `pgid=1` 后 `stop` 只停止真实服务组，无越权信号 |
+| 4 | 新增 `HEALTH_TIMEOUT`（默认 5s）、`HEALTH_INTERVAL`；`run_with_timeout` 优先 `timeout`，否则内置 watchdog；`status --no-health`、`health` 命令 | 健康命令挂起时 `start` 在超时后失败，无残留进程 |
+| 5 | 锁优先使用 `flock`（不删除锁文件、无陈旧清理竞态）；无 `flock` 时回退文件锁；新增 `LOCK_WAIT` 重试；spawn/hook 关闭锁 fd | `flock` 占用时立即失败，`LOCK_WAIT=3` 等待后成功 |
+| 6 | 等待 runner PID 改为 50 次 `sleep_short` 轮询；超时不再盲信 `$!`，确认存活才使用，否则明确失败并清理 | 正常启动/重载/失败清理测试通过 |
+| 7 | `check_pid` 在主进程退出但进程组仍存活时返回“运行中（孤儿组）”；`status`/`ps`/`stop` 支持孤儿进程组 | `kill -KILL` 包装进程后 `status` 报告 process group，`stop` 清理业务进程 |
+| 8 | PID 元数据增加 `log_file`/`no_log`；`stop`/`reload`/`status` 优先使用实例元数据；新增 `.server.pid.exit` 与 `.server.pid.state` | `--no-log` 启动后 stop 不再写历史日志；`status --json` 读取退出状态/启动次数 |
+| 9 | `_validate_uint` 拒绝前导零；新增数值配置统一校验 | `LOG_MAX_BACKUPS=08` 被 `configtest`/启动拒绝 |
+| 10 | 新增全局 `--set KEY=VALUE`、`--env-file`、`--instance`、`--log`；`status/ps/logs/paths/config/configtest/doctor` 统一校验配置；README 同步 | `--set`/`--env-file`/`--instance`/`--log` 测试通过 |
+| 11 | `process_alive` 在 `/proc` 不可读时先检查目录存在，再对 `kill -0` 的 EPERM 做 best-effort 识别；README 说明 hidepid 限制 | 代码路径检查；同用户/hidepid=1 更稳健 |
+| 12 | `clean` 非 TTY 且无 `-y` 时拒绝执行；取消返回 0；清理 `.start.*`/`.runner.*`/`.tmp.*` 等残留；新增 `--state` | 非交互拒绝、`clean -y` 删除当前+备份日志、`clean --state` 清理状态文件 |
+| 13 | 全局 `umask 077`；`.env` 忽略 `IFS`/`LD_PRELOAD` 等保留键并告警非法行；服务 `PATH` 与管理器 `PATH` 隔离；新增 `HIDE_COMMAND` | 保留键被忽略、日志/PID 为 0600、`HIDE_COMMAND=1` 隐藏命令 |
+| 14 | `logs -f` 启动前探测一次 `tail -F` 支持性，选定 `-F` 或 `-f`，不再用 `\|\|` 兜底运行期错误 | 代码检查 + `logs -f` 测试路径 |
+| 15 | 启动前对 `START_COMMAND` 执行 `sh -n -c` 预检（在钩子与日志轮转之前）；`configtest`/`doctor` 同步校验 | 语法错误启动直接失败，不轮转日志 |
+| 16 | `restart` 缺失 `START_COMMAND` 时回退使用 PID 元数据 `cmd`（隐藏命令除外）并告警；移除无条件 `sleep 1` | 代码路径；测试通过 |
+| 17 | 提取 `list_clean_files`/`state_set`/`run_with_timeout`/`_dir_usable` 等辅助；修正 `.env` 引号剥离与告警；其余 POSIX 无 `local` 的全局变量风格保留并在文档说明 | shellcheck 0 提示；.env 边界测试通过 |
+| 18 | runner 改为写入 `STATE_DIR` 下 0600 临时脚本，不再通过 `sh -c` 多行 argv；业务命令子 shell 隔离 `RR_WATCH`/位置参数；启动后删除 runner 文件 | `ps` 不再暴露 runner 文本；长命令不受 ARG_MAX 限制 |
+| 19 | 新增 `stop --force/--timeout`；`shutdown` 保留为强制停止别名；`-h` 直接退出 0；`clean` 取消返回 0；新增 `status --json/--quiet/--no-health`、`logs --all/-b`、`health`、`version`、`reload`、`start --foreground` | 新增断言全部通过 |
+| 20 | 修复 shellcheck 注释与测试 `SC2086`；新增 `.github/workflows/ci.yml`（dash/bash/busybox + shellcheck + unit verify）；测试增加 `wait_services` 并扩展到 95 断言 | `shellcheck` 0 提示；CI 配置完成 |
+| 21 | 重写 README 与 `.env.example`，同步全部命令/选项/配置/安全/兼容性/已知限制；更新本报告状态 | 文档与实现一致 |
+| 22 | `install` 通过 `server config` 动态渲染 `TimeoutStartSec`/`TimeoutStopSec`；新增 `uninstall`、`--version`、`--unit-name`（多实例 unit 名）；保留 lingering 提示 | 动态超时渲染测试、`--unit-name` 测试通过 |
+
+### 缺失能力落地情况
+
+- 已落地：`reload`、停机/退出钩子、`stop --force/--timeout`、`start --foreground`、健康超时/间隔与 `health`、`config/configtest/doctor`、`--version`、`--env-file`/`--set`/`--instance`、日志大小滚动/按天清理/备份查看、`status --json/--quiet/uptime/start_count`、退出状态持久化、`ON_EXIT` 崩溃通知钩子、`install uninstall/status/--unit-name`、CI、安全基线（umask/保留键/PATH 隔离/HIDE_COMMAND）、可选 `AUTO_RESTART`。
+- 仍保留为可选增强（未纳入本次）：逐行业务日志时间戳（`LOG_TIMESTAMP`）、man page 与 shell completion、发布打包/校验和、`server@.service` 模板（当前用 `install --unit-name` 支持多实例 unit 名）。
+
+### 第二轮验证记录
+
+- `sh -n` / `bash -n`：`server`、`install`、`tests/run.sh` 通过；
+- `shellcheck -s sh server install`：0 条提示；`shellcheck -s sh -e SC2317 tests/run.sh`：0 条提示；
+- 渲染后的 `server.service` 经 `systemd-analyze verify` 校验通过；
+- `sh tests/run.sh` 与 `SHELL=bash sh tests/run.sh`：各 **95 通过、0 失败**；
+- 探针复现并验证：`exec` watcher 清理、孤儿进程组 `status/ps/stop`、`pgid=1` 篡改安全、`AUTO_RESTART`、日志大小滚动、`--set/--env-file/--instance/--log`、`flock` 等待、`HIDE_COMMAND`、JSON 转义、`clean --state`。
