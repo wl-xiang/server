@@ -1,0 +1,23 @@
+# Managed by the server manager install script (./install enable).
+# Re-run ./install enable after changing the install directory, STATE_DIR,
+# PID_FILE_NAME or timeout settings so the rendered values stay in sync.
+# The @...@ placeholders are filled in by ./install.
+
+[Unit]
+Description=Server Manager service (@INSTALL_DIR@)
+After=network.target
+
+[Service]
+Type=forking
+PIDFile=@PID_FILE@
+WorkingDirectory=@INSTALL_DIR@
+ExecStart="@INSTALL_DIR@/server" start
+ExecStop="@INSTALL_DIR@/server" stop
+# Derived from START_WAIT/HEALTH_TIMEOUT and STOP_TIMEOUT by ./install.
+TimeoutStartSec=@TIMEOUT_START_SEC@
+TimeoutStopSec=@TIMEOUT_STOP_SEC@
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=@WANTED_BY@

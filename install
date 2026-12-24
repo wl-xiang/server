@@ -1,0 +1,460 @@
+#!/bin/sh
+# =============================================================================
+# Server Manager systemd installer.
+#
+# Commands:
+#   enable    Render server.service and enable it at boot
+#   disable   Disable the unit and remove the installed copy
+#   status    Show installation / enablement / active state
+#   help      Show this help
+#
+# Options:
+#   --system          Use the system unit directory (/etc/systemd/system)
+#   --user            Use the user unit directory (~/.config/systemd/user)
+#   --unit-dir DIR    Override the unit directory (custom setups / testing)
+#   --now             With enable: also start the service
+#   --stop            With disable: also stop the service
+#   --dry-run, -n     Print actions without changing files or calling systemctl
+#   -h, --help        Show this help
+#
+# Default mode: --system when run as root, --user otherwise.
+# The unit is rendered from ./server.service with absolute paths. Persistent
+# configuration (START_COMMAND, STATE_DIR, PID_FILE_NAME, ...) must live in
+# .env: a systemd service does not inherit the installer's shell environment.
+# =============================================================================
+
+_resolve_script_dir() {
+    _rsd_path=$1
+    if command -v readlink >/dev/null 2>&1; then
+        _rsd_hops=0
+        while [ -L "${_rsd_path}" ] && [ "${_rsd_hops}" -lt 40 ]; do
+            _rsd_link=$(readlink "${_rsd_path}" 2>/dev/null) || break
+            case "${_rsd_link}" in
+                /*) _rsd_path=${_rsd_link} ;;
+                *)  _rsd_path="$(dirname "${_rsd_path}")/${_rsd_link}" ;;
+            esac
+            _rsd_hops=$((_rsd_hops + 1))
+        done
+    fi
+    cd "$(dirname "${_rsd_path}")" 2>/dev/null && pwd
+}
+
+SCRIPT_DIR=$(_resolve_script_dir "$0") || {
+    printf 'Error: cannot resolve the script directory\n' >&2
+    exit 1
+}
+
+SERVER="${SCRIPT_DIR}/server"
+UNIT_TEMPLATE="${SCRIPT_DIR}/server.service"
+UNIT_NAME="server.service"
+UNIT_MARKER='# Managed by the server manager install script'
+INSTALL_VERSION="1.2.0"
+
+print_info()    { printf '%s\n' "$*"; }
+print_success() { printf '%s\n' "$*"; }
+print_warn()    { printf 'Warning: %s\n' "$*"; }
+print_error()   { printf 'Error: %s\n' "$*" >&2; }
+
+show_usage() {
+    cat <<EOF
+Usage: $0 [options] <enable|disable|status|help>
+
+Commands:
+  enable      Install/refresh server.service and enable it at boot
+  disable     Disable boot autostart and remove the installed unit
+  uninstall   Alias for disable
+  status      Show unit installation, enablement and active state
+  help        Show this help
+
+Options:
+  --system        Install as a system unit (/etc/systemd/system)
+  --user          Install as a user unit (~/.config/systemd/user)
+  --unit-dir DIR  Override the unit directory (useful for tests)
+  --unit-name NAME
+                  Use NAME.service instead of server.service (multi-instance)
+  --now           With enable: also start the service
+  --stop          With disable: also stop the service
+  --dry-run, -n   Show what would be done without changing anything
+  --version, -V   Show version and exit
+  -h, --help      Show this help
+
+Default mode: --system when run as root, --user otherwise.
+Persistent settings belong in .env (systemd does not inherit your shell env).
+EOF
+}
+
+MODE=""
+UNIT_DIR=""
+UNIT_NAME_OPT=""
+NOW=0
+STOP=0
+DRY_RUN=0
+COMMAND=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --system)
+            MODE=system
+            shift
+            ;;
+        --user)
+            MODE=user
+            shift
+            ;;
+        --unit-dir)
+            if [ $# -lt 2 ]; then
+                print_error "$1 requires a directory argument"
+                exit 1
+            fi
+            UNIT_DIR=$2
+            shift 2
+            ;;
+        --unit-dir=*)
+            UNIT_DIR=${1#*=}
+            shift
+            ;;
+        --unit-name)
+            if [ $# -lt 2 ]; then
+                print_error "$1 requires a name"
+                exit 1
+            fi
+            UNIT_NAME_OPT=$2
+            shift 2
+            ;;
+        --unit-name=*)
+            UNIT_NAME_OPT=${1#*=}
+            shift
+            ;;
+        --now)
+            NOW=1
+            shift
+            ;;
+        --stop)
+            STOP=1
+            shift
+            ;;
+        --dry-run|-n)
+            DRY_RUN=1
+            shift
+            ;;
+        -h|--help)
+            show_usage
+            exit 0
+            ;;
+        --version|-V)
+            printf 'server manager installer %s\n' "${INSTALL_VERSION}"
+            exit 0
+            ;;
+        enable|disable|uninstall|status|help)
+            if [ -n "${COMMAND}" ]; then
+                print_error "unexpected command: $1"
+                exit 1
+            fi
+            COMMAND=$1
+            shift
+            ;;
+        *)
+            print_error "unknown argument: $1"
+            show_usage
+            exit 1
+            ;;
+    esac
+done
+
+if [ -z "${COMMAND}" ]; then
+    show_usage
+    exit 1
+fi
+if [ "${COMMAND}" = "help" ]; then
+    show_usage
+    exit 0
+fi
+
+if [ -z "${MODE}" ]; then
+    if [ "$(id -u 2>/dev/null)" = "0" ]; then
+        MODE=system
+    else
+        MODE=user
+    fi
+fi
+
+if [ -z "${UNIT_DIR}" ]; then
+    if [ "${MODE}" = "system" ]; then
+        UNIT_DIR="/etc/systemd/system"
+    elif [ -n "${XDG_CONFIG_HOME:-}" ]; then
+        UNIT_DIR="${XDG_CONFIG_HOME}/systemd/user"
+    elif [ -n "${HOME:-}" ]; then
+        UNIT_DIR="${HOME}/.config/systemd/user"
+    else
+        print_error "HOME is not set; pass --unit-dir"
+        exit 1
+    fi
+fi
+
+if [ -n "${UNIT_NAME_OPT}" ]; then
+    case "${UNIT_NAME_OPT}" in
+        */*|*' '*|*'	'*|'')
+            print_error "invalid unit name: '${UNIT_NAME_OPT}'"
+            exit 1
+            ;;
+    esac
+    case "${UNIT_NAME_OPT}" in
+        *.service) UNIT_NAME=${UNIT_NAME_OPT} ;;
+        *) UNIT_NAME="${UNIT_NAME_OPT}.service" ;;
+    esac
+fi
+
+UNIT_FILE="${UNIT_DIR}/${UNIT_NAME}"
+
+if [ "${MODE}" = "system" ]; then
+    WANTED_BY="multi-user.target"
+else
+    WANTED_BY="default.target"
+fi
+
+_sed_escape() {
+    printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'
+}
+
+render_unit() {
+    _ru_pid_file=$1
+    _ru_dir_esc=$(_sed_escape "${SCRIPT_DIR}") || return 1
+    _ru_pid_esc=$(_sed_escape "${_ru_pid_file}") || return 1
+    sed -e "s|@INSTALL_DIR@|${_ru_dir_esc}|g" \
+        -e "s|@PID_FILE@|${_ru_pid_esc}|g" \
+        -e "s|@WANTED_BY@|${WANTED_BY}|g" \
+        -e "s|@TIMEOUT_START_SEC@|${UNIT_START_TIMEOUT}|g" \
+        -e "s|@TIMEOUT_STOP_SEC@|${UNIT_STOP_TIMEOUT}|g" \
+        "${UNIT_TEMPLATE}"
+}
+
+resolve_config() {
+    if [ ! -x "${SERVER}" ]; then
+        print_error "${SERVER} is not executable"
+        return 1
+    fi
+    _rpf_path=${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
+    _rpf_out=$(cd "${SCRIPT_DIR}" && env -i PATH="${_rpf_path}" "${SERVER}" config) || {
+        print_error "failed to resolve configuration via '${SERVER} config' (check .env)"
+        return 1
+    }
+    PID_FILE=$(printf '%s\n' "${_rpf_out}" | sed -n 's/^PID_FILE=//p' | head -n 1)
+    case "${PID_FILE}" in
+        /*) ;;
+        *)
+            print_error "could not determine PID_FILE from '${SERVER} config'"
+            return 1
+            ;;
+    esac
+    _rc_stop=$(printf '%s\n' "${_rpf_out}" | sed -n 's/^STOP_TIMEOUT=//p' | head -n 1)
+    _rc_start=$(printf '%s\n' "${_rpf_out}" | sed -n 's/^START_WAIT=//p' | head -n 1)
+    _rc_health=$(printf '%s\n' "${_rpf_out}" | sed -n 's/^HEALTH_TIMEOUT=//p' | head -n 1)
+    case "${_rc_stop}" in ''|*[!0-9]*) _rc_stop=30 ;; esac
+    case "${_rc_start}" in ''|*[!0-9]*) _rc_start=1 ;; esac
+    case "${_rc_health}" in ''|*[!0-9]*) _rc_health=5 ;; esac
+    UNIT_STOP_TIMEOUT=$((_rc_stop + 15))
+    [ "${UNIT_STOP_TIMEOUT}" -ge 15 ] || UNIT_STOP_TIMEOUT=15
+    UNIT_START_TIMEOUT=$((_rc_start + _rc_health + 60))
+    [ "${UNIT_START_TIMEOUT}" -ge 60 ] || UNIT_START_TIMEOUT=60
+    return 0
+}
+
+_run_systemctl() {
+    _rsc_prefix="systemctl"
+    if [ "${MODE}" = "user" ]; then
+        _rsc_prefix="systemctl --user"
+    fi
+    if [ "${DRY_RUN}" = "1" ]; then
+        printf 'would run: %s' "${_rsc_prefix}"
+        for _rsc_arg in "$@"; do
+            printf ' %s' "${_rsc_arg}"
+        done
+        printf '\n'
+        return 0
+    fi
+    if ! command -v systemctl >/dev/null 2>&1; then
+        print_error "systemctl not found; systemd is required"
+        return 1
+    fi
+    if [ "${MODE}" = "user" ]; then
+        systemctl --user "$@"
+    else
+        systemctl "$@"
+    fi
+}
+
+check_linger() {
+    [ "${MODE}" = "user" ] || return 0
+    _cl_user=$(id -un 2>/dev/null) || _cl_user=${USER:-}
+    [ -n "${_cl_user}" ] || return 0
+    if command -v loginctl >/dev/null 2>&1; then
+        if loginctl show-user "${_cl_user}" 2>/dev/null | grep -q '^Linger=yes$'; then
+            return 0
+        fi
+    fi
+    print_warn "user units start at boot only when lingering is enabled for ${_cl_user}"
+    print_info "  Enable it with: loginctl enable-linger ${_cl_user}"
+}
+
+do_enable() {
+    if [ ! -f "${UNIT_TEMPLATE}" ]; then
+        print_error "template not found: ${UNIT_TEMPLATE}"
+        return 1
+    fi
+    resolve_config || return 1
+
+    if [ -f "${UNIT_FILE}" ] && ! grep -qF "${UNIT_MARKER}" "${UNIT_FILE}" 2>/dev/null; then
+        print_error "${UNIT_FILE} exists and is not managed by this script"
+        return 1
+    fi
+
+    if [ "${DRY_RUN}" != "1" ] && ! command -v systemctl >/dev/null 2>&1; then
+        print_error "systemctl not found; systemd is required"
+        return 1
+    fi
+
+    if [ "${DRY_RUN}" = "1" ]; then
+        print_info "Would install ${UNIT_FILE}:"
+        render_unit "${PID_FILE}" || return 1
+        _run_systemctl daemon-reload || return 1
+        _run_systemctl enable "${UNIT_NAME}" || return 1
+        if [ "${NOW}" = "1" ]; then
+            _run_systemctl start "${UNIT_NAME}" || return 1
+        fi
+        check_linger
+        return 0
+    fi
+
+    if ! mkdir -p "${UNIT_DIR}" 2>/dev/null || [ ! -w "${UNIT_DIR}" ]; then
+        print_error "cannot write to unit directory: ${UNIT_DIR}"
+        return 1
+    fi
+
+    _de_tmp="${UNIT_DIR}/.${UNIT_NAME}.tmp.$$"
+    if ! render_unit "${PID_FILE}" > "${_de_tmp}"; then
+        rm -f "${_de_tmp}" 2>/dev/null
+        print_error "failed to render ${UNIT_TEMPLATE}"
+        return 1
+    fi
+    if ! mv -f "${_de_tmp}" "${UNIT_FILE}" 2>/dev/null; then
+        rm -f "${_de_tmp}" 2>/dev/null
+        print_error "failed to install ${UNIT_FILE}"
+        return 1
+    fi
+    print_info "Installed ${UNIT_FILE}"
+
+    if ! _run_systemctl daemon-reload; then
+        print_error "systemctl daemon-reload failed; unit was written to ${UNIT_FILE}"
+        return 1
+    fi
+    if ! _run_systemctl enable "${UNIT_NAME}"; then
+        print_error "systemctl enable ${UNIT_NAME} failed"
+        return 1
+    fi
+    if [ "${NOW}" = "1" ]; then
+        if ! _run_systemctl start "${UNIT_NAME}"; then
+            print_error "systemctl start ${UNIT_NAME} failed"
+            return 1
+        fi
+        print_success "Enabled ${UNIT_NAME} at boot and started it"
+    else
+        print_success "Enabled ${UNIT_NAME} at boot"
+    fi
+    print_info "PID file: ${PID_FILE}"
+    if [ "${MODE}" = "user" ]; then
+        print_info "Control it with: systemctl --user start|stop|status ${UNIT_NAME}"
+    else
+        print_info "Control it with: systemctl start|stop|status ${UNIT_NAME}"
+    fi
+    check_linger
+    return 0
+}
+
+do_disable() {
+    _dd_rc=0
+
+    if [ "${STOP}" = "1" ]; then
+        if ! _run_systemctl stop "${UNIT_NAME}"; then
+            print_warn "systemctl stop ${UNIT_NAME} failed"
+            _dd_rc=1
+        fi
+    fi
+
+    if [ "${DRY_RUN}" = "1" ]; then
+        _run_systemctl disable "${UNIT_NAME}" || _dd_rc=1
+    elif command -v systemctl >/dev/null 2>&1; then
+        # A unit that was never loaded makes disable fail; the file removal
+        # below is still authoritative, so only warn in that case.
+        _run_systemctl disable "${UNIT_NAME}" >/dev/null 2>&1 || true
+    else
+        print_warn "systemctl not found; skipping systemctl disable"
+    fi
+
+    if [ -f "${UNIT_FILE}" ]; then
+        if grep -qF "${UNIT_MARKER}" "${UNIT_FILE}" 2>/dev/null; then
+            if [ "${DRY_RUN}" = "1" ]; then
+                print_info "Would remove ${UNIT_FILE}"
+            elif rm -f "${UNIT_FILE}" 2>/dev/null; then
+                print_info "Removed ${UNIT_FILE}"
+            else
+                print_error "cannot remove ${UNIT_FILE}"
+                _dd_rc=1
+            fi
+        else
+            print_warn "${UNIT_FILE} was not installed by this script; leaving it in place"
+        fi
+    fi
+
+    if [ "${DRY_RUN}" = "1" ]; then
+        _run_systemctl daemon-reload || _dd_rc=1
+    elif command -v systemctl >/dev/null 2>&1; then
+        _run_systemctl daemon-reload >/dev/null 2>&1 || print_warn "systemctl daemon-reload failed"
+    fi
+
+    if [ "${_dd_rc}" -eq 0 ]; then
+        print_success "Boot autostart disabled"
+    fi
+    return "${_dd_rc}"
+}
+
+do_status() {
+    _ds_installed=no
+    if [ -f "${UNIT_FILE}" ]; then
+        _ds_installed=yes
+    fi
+    _ds_enabled=unknown
+    _ds_active=unknown
+    if command -v systemctl >/dev/null 2>&1; then
+        if [ "${MODE}" = "user" ]; then
+            _ds_enabled=$(systemctl --user is-enabled "${UNIT_NAME}" 2>/dev/null) || true
+            _ds_active=$(systemctl --user is-active "${UNIT_NAME}" 2>/dev/null) || true
+        else
+            _ds_enabled=$(systemctl is-enabled "${UNIT_NAME}" 2>/dev/null) || true
+            _ds_active=$(systemctl is-active "${UNIT_NAME}" 2>/dev/null) || true
+        fi
+    fi
+    [ -n "${_ds_enabled}" ] || _ds_enabled=unknown
+    [ -n "${_ds_active}" ] || _ds_active=unknown
+
+    print_info "Mode: ${MODE}"
+    print_info "Unit file: ${UNIT_FILE} (installed: ${_ds_installed})"
+    print_info "Enabled: ${_ds_enabled}"
+    print_info "Active: ${_ds_active}"
+    check_linger
+    return 0
+}
+
+case "${COMMAND}" in
+    enable)
+        do_enable
+        exit $?
+        ;;
+    disable|uninstall)
+        do_disable
+        exit $?
+        ;;
+    status)
+        do_status
+        exit $?
+        ;;
+esac
