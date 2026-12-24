@@ -652,6 +652,9 @@ if [ -n "${RR_WATCH}" ]; then
     kill "${RR_WATCH}" 2>/dev/null
 fi
 printf "\n[manager] service exited with status %s at %s\n" "$status" "$(date "+%Y-%m-%d %H:%M:%S")" >> "$1"
+# Propagate the service exit status so supervisors (systemd, waitpid) can
+# distinguish a clean exit from a crash.
+exit "$status"
 RUNNER_EOF
 }
 
@@ -1105,6 +1108,23 @@ do_status() {
 }
 
 # -----------------------------------------------------------------------------
+# paths: print resolved paths as KEY=VALUE lines. Used by systemd integration
+# and by scripts that need the effective PID/log locations without parsing .env.
+# -----------------------------------------------------------------------------
+do_paths() {
+    [ $# -eq 0 ] || { print_error "Error: unknown option for paths: $1"; return 1; }
+    validate_config || return 1
+    printf 'SCRIPT_DIR=%s\n' "${SCRIPT_DIR}"
+    printf 'LOG_DIR=%s\n' "${LOG_DIR}"
+    printf 'LOG_FILE=%s\n' "${LOG_FILE}"
+    printf 'STATE_DIR=%s\n' "${STATE_DIR}"
+    printf 'PID_FILE=%s\n' "${PID_FILE}"
+    printf 'LOCK_FILE=%s\n' "${LOCK_FILE}"
+    printf 'WORK_DIR=%s\n' "${WORK_DIR}"
+    return 0
+}
+
+# -----------------------------------------------------------------------------
 # ps: list every process that belongs to the managed service (the wrapper shell
 # recorded in the PID file plus all of its descendants), parents first.
 # -----------------------------------------------------------------------------
@@ -1469,6 +1489,7 @@ Commands:
   restart     Restart the service (accepts the same options as start)
   status      Show service status
               (exit code: 0 running, 1 unhealthy, 3 stopped)
+  paths       Print resolved paths as KEY=VALUE lines
   ps          List the service process tree (wrapper and all children)
               (exit code: 0 running, 3 stopped)
   logs        Show the log file (default: whole file)
@@ -1538,6 +1559,11 @@ case "$1" in
     status)
         shift
         do_status "$@"
+        exit $?
+        ;;
+    paths)
+        shift
+        do_paths "$@"
         exit $?
         ;;
     ps)

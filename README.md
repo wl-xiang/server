@@ -1,6 +1,6 @@
 # Server Manager
 
-后台服务管理脚本：以守护方式启动任意前台命令，并提供停止、状态查询、日志查看、日志滚动、健康检查与日志清理能力。脚本仅使用 POSIX `sh` 语法，兼容 `dash` 与 `bash`，进程在 SSH 断连后继续常驻运行。
+后台服务管理脚本：以守护方式启动任意前台命令，并提供停止、状态查询、日志查看、日志滚动、健康检查与日志清理能力。脚本仅使用 POSIX `sh` 语法，兼容 `dash` 与 `bash`，进程在 SSH 断连后继续常驻运行。另提供 `install` 脚本与 `server.service` 模板，可注册为 systemd 开机自启服务。
 
 ## 项目概况
 
@@ -19,6 +19,8 @@
 ```
 .
 ├── server          # 服务管理脚本（主入口）
+├── install         # systemd 开机自启安装脚本（enable/disable/status）
+├── server.service  # systemd unit 模板（由 install 渲染绝对路径）
 ├── test_server.py  # 用于测试/演示的示例前台服务
 ├── tests/run.sh    # 自动化回归测试
 ├── .env.example    # 环境变量配置模板
@@ -52,6 +54,24 @@ cp .env.example .env
 ./server start --command "python3 test_server.py"
 ```
 
+### 开机自启（systemd）
+
+```bash
+# root：安装到 /etc/systemd/system 并 enable
+./install enable
+# 普通用户：安装到 ~/.config/systemd/user 并 enable
+./install --user enable
+
+./install status           # 查看安装/启用/运行状态
+./install enable --now     # enable 后立即 start
+./install disable          # 取消开机自启并移除已安装的 unit
+./install --dry-run enable # 只打印将要写入的 unit 与执行的 systemctl 命令
+```
+
+`install` 会从 `server.service` 模板渲染出当前目录的绝对路径，并通过 `server paths` 获取生效的 `PID_FILE`（因此 `.env` 中的 `STATE_DIR` / `PID_FILE_NAME` 会被正确带入）。unit 使用 `Type=forking` + `PIDFile=` 跟踪包装进程，服务异常退出时由 systemd 按 `Restart=on-failure` 拉起；正常停止仍通过 `./server stop` 完成。
+
+> systemd 服务不会继承安装时的 shell 环境，持久配置请写在 `.env` 中；修改安装目录、`STATE_DIR` 或 `PID_FILE_NAME` 后需重新执行 `./install enable`。用户级 unit 需开启 lingering（`loginctl enable-linger <user>`）才能在未登录时随开机启动，`install` 会检测并提示。
+
 ## 命令说明
 
 | 命令 | 说明 |
@@ -61,6 +81,7 @@ cp .env.example .env
 | `shutdown` | 立即强制停止（SIGKILL） |
 | `restart` | 重启服务；未运行时直接启动，支持 `start` 同款选项 |
 | `status` | 查看状态，退出码见下文 |
+| `paths` | 以 `KEY=VALUE` 形式输出解析后的路径（供 systemd/脚本集成使用） |
 | `ps` | 列出服务的整棵进程树（包装进程及其全部子进程） |
 | `logs` | 查看日志，支持 `-n NUM` 与 `-f` |
 | `clean` | 清理日志，支持 `-y` 与 `--dry-run` |
@@ -76,17 +97,20 @@ cp .env.example .env
 
 `status` 会额外显示记录的启动命令与日志路径；停止状态下会显示日志里最后一次退出码记录。
 
+### paths
+
+`./server paths` 输出当前生效的 `SCRIPT_DIR`、`LOG_DIR`、`LOG_FILE`、`STATE_DIR`、`PID_FILE`、`LOCK_FILE`、`WORK_DIR`，每行 `KEY=VALUE`。路径已按 `.env` 与相对路径规则解析为绝对路径，不依赖调用者当前目录；`install` 用它来渲染 systemd unit 的 `PIDFile=`。
+
 ### ps
 
 列出当前服务的整棵进程树：以 PID 文件记录的包装进程为根，按父子关系逐层缩进，显示 PID、父 PID、进程组、状态、运行时长和命令行。服务未运行时退出码为 `3`。
 
 ```
 $ ./server ps
-Server process tree (PID: 868183, PGID: 868183, 3 process(es)):
+Server process tree (PID: 868183, PGID: 868183, 2 process(es)):
   PID     PPID    PGID    STATE ELAPSED    COMMAND
-  868183  1800    868183  S     01:20:15   sh -c (wrapper) sh -c 'python3 app.py; :'
-    868184  868183  868183  S     01:20:15   sh -c python3 app.py; :
-      868186  868184  868183  S     01:20:15   python3 app.py
+  868183  1800    868183  S     01:20:15   sh -c (wrapper) python3 app.py
+    868184  868183  868183  S     01:20:15   python3 app.py
 ```
 
 第一行的 PID 是包装 shell，业务进程是它的后代；`stop` 时整个进程组都会收到信号。
@@ -315,7 +339,7 @@ HEALTH_COMMAND=python3 -c "import socket,sys; s=socket.socket(); s.settimeout(1)
 ## 已知限制
 
 1. **仅支持前台运行型命令**。自行 `fork` 后退出的命令（如 `nginx` 默认模式）会被判定为启动失败，脚本会清理其残留进程组。请让服务保持前台运行（`daemon off` / `--foreground`）。
-2. **不做自动重启/守护**。进程退出后状态变为 stopped，不会自动拉起。生产环境建议交给 systemd/supervisor，本脚本用于单机快捷启停与日志追踪。
+2. **脚本本身不做自动重启/守护**。进程退出后状态变为 stopped，不会自动拉起。生产环境建议通过 `./install enable` 注册 systemd unit（异常退出由 `Restart=on-failure` 拉起），或交给其他 supervisor；本脚本用于单机快捷启停与日志追踪。包装进程现在会把业务退出码透传给父进程（systemd 可据此判断崩溃）。
 3. **不支持 `reload`**。脚本没有统一的配置重载语义（不同服务对 `SIGHUP` 的处理不同），需要重载时请重启，或由业务侧自行提供信号/接口。
 4. **单机单实例语义**。同一目录默认管理一个服务；需要多实例时，为每个实例设置不同的 `PID_FILE_NAME` 与 `LOG_FILE_NAME`（可选不同 `STATE_DIR`）。
 5. **不处理服务内部自身的 daemon 化与进程组逃逸**（如子进程自行 `setsid`）。
@@ -332,7 +356,7 @@ SHELL='bash' sh tests/run.sh       # 换一种 shell 再跑一遍
 SHELL='busybox sh' sh tests/run.sh
 ```
 
-测试在临时目录中启动示例服务 `test_server.py`，覆盖启停与进程组清理、重复 `start` 幂等、`restart`、`ps` 进程树、钩子失败时日志不轮转、`.env` 解析边界、陈旧锁清理与参数校验，全部通过时退出码为 0。工作区不会被修改。
+测试在临时目录中启动示例服务 `test_server.py`，覆盖启停与进程组清理、重复 `start` 幂等、`restart`、`ps` 进程树、钩子失败时日志不轮转、`.env` 解析边界、陈旧锁清理、参数校验、`paths` 路径解析，以及 `install enable/disable`（使用临时 unit 目录与伪 `systemctl`，不会改动系统配置），全部通过时退出码为 0。工作区不会被修改。
 
 ### 手动演示
 

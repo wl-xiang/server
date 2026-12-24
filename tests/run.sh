@@ -29,14 +29,19 @@ cleanup() {
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT TERM
 
-cp "${ROOT}/server" "${ROOT}/test_server.py" "${TMP}/"
-chmod +x "${TMP}/server"
+cp "${ROOT}/server" "${ROOT}/test_server.py" "${ROOT}/install" "${ROOT}/server.service" "${TMP}/"
+chmod +x "${TMP}/server" "${TMP}/install"
 
 # Run the manager inside the temp dir (START_WAIT=0 keeps the tests fast).
 # LOG_DIR is unset so a host environment value cannot redirect test logs away
 # from the temporary directory.
 srv() {
     (cd "${TMP}" && env -u LOG_DIR START_WAIT="${START_WAIT:-0}" ${SERVER_SHELL} ./server "$@" 2>&1)
+}
+
+inst() {
+    (cd "${TMP}" && PATH="${TMP}/bin:${PATH}" SYSTEMCTL_LOG="${TMP}/systemctl.log" \
+        ${SERVER_SHELL} ./install "$@" 2>&1)
 }
 
 pid_of() { head -n 1 "${TMP}/server.pid" 2>/dev/null; }
@@ -53,6 +58,21 @@ services() {
         fi
     done
     printf '%s\n' "${_n}"
+}
+
+# Wait until the demo service has finished exec'ing (python3 may be a wrapper
+# such as a pyenv shim, so START_WAIT=0 can observe it mid-startup).
+wait_services() {
+    _ws_want=$1
+    _ws_i=0
+    while [ "${_ws_i}" -lt 50 ]; do
+        if [ "$(services)" = "${_ws_want}" ]; then
+            return 0
+        fi
+        sleep 0.1
+        _ws_i=$((_ws_i + 1))
+    done
+    return 1
 }
 
 assert_ok() {
@@ -88,6 +108,7 @@ fi
 srv status >/dev/null
 assert_eq "status returns 0 while running" "0" "$?"
 
+wait_services 1
 out=$(srv ps)
 assert_eq "ps returns 0 while running" "0" "$?"
 case "${out}" in
@@ -102,6 +123,7 @@ srv ps unexpected >/dev/null
 assert_eq "ps rejects unknown arguments" "1" "$?"
 
 srv start -c "python3 test_server.py" >/dev/null
+wait_services 1
 
 assert_eq "exactly one service process is running" "1" "$(services)"
 
@@ -115,6 +137,7 @@ assert_eq "no service process survives stop" "0" "$(services)"
 echo "== start is idempotent while the service is running =="
 rm -rf "${TMP}/logs"
 srv start -c "python3 test_server.py" >/dev/null
+wait_services 1
 first_pid=$(pid_of)
 out=$(srv start -c "python3 test_server.py")
 assert_eq "second start succeeds without starting a duplicate" "0" "$?"
@@ -148,6 +171,7 @@ assert_eq "no service process survives stop after restart" "0" "$(services)"
 echo "== --no-log discards all output =="
 rm -rf "${TMP}/logs"
 srv start -c "python3 test_server.py" --no-log >/dev/null
+wait_services 1
 assert_eq "no-log service is running" "1" "$(services)"
 assert_eq "no log file is created" "0" "$([ -f "$TMP/logs/server.log" ] && echo 1 || echo 0)"
 srv stop >/dev/null
@@ -157,6 +181,7 @@ assert_eq "no service survives no-log stop" "0" "$(services)"
 echo "== --log-rotate starts the service with daily rotation =="
 rm -rf "${TMP}/logs"
 srv start -c "python3 test_server.py" --log-rotate >/dev/null
+wait_services 1
 assert_eq "log-rotate service is running" "1" "$(services)"
 assert_eq "log file is created" "1" "$([ -f "$TMP/logs/server.log" ] && echo 1 || echo 0)"
 srv stop >/dev/null
@@ -225,6 +250,55 @@ srv stop unexpected >/dev/null
 assert_eq "stop rejects unknown arguments" "1" "$?"
 srv status unexpected >/dev/null
 assert_eq "status rejects unknown arguments" "1" "$?"
+
+# -----------------------------------------------------------------------------
+echo "== server paths =="
+out=$(srv paths)
+assert_eq "paths succeeds" "0" "$?"
+case "${out}" in
+    *"PID_FILE=${TMP}/server.pid"*) assert_ok "paths reports the effective PID file" ;;
+    *) assert_fail "paths reports the effective PID file" "PID_FILE=${TMP}/server.pid" "${out}" ;;
+esac
+
+# -----------------------------------------------------------------------------
+echo "== install enable / disable =="
+mkdir -p "${TMP}/bin" "${TMP}/unit"
+cat > "${TMP}/bin/systemctl" <<'EOF'
+#!/bin/sh
+printf 'systemctl %s\n' "$*" >> "${SYSTEMCTL_LOG}"
+exit 0
+EOF
+chmod +x "${TMP}/bin/systemctl"
+
+out=$(inst --system --unit-dir "${TMP}/unit" enable)
+assert_eq "install enable succeeds" "0" "$?"
+assert_eq "unit file is installed" "1" "$([ -f "${TMP}/unit/server.service" ] && echo 1 || echo 0)"
+if grep -qF "ExecStart=\"${TMP}/server\" start" "${TMP}/unit/server.service" 2>/dev/null; then
+    assert_ok "unit ExecStart runs server start"
+else
+    assert_fail "unit ExecStart runs server start" "ExecStart=\"${TMP}/server\" start" "$(cat "${TMP}/unit/server.service" 2>/dev/null)"
+fi
+if grep -qF "PIDFile=${TMP}/server.pid" "${TMP}/unit/server.service" 2>/dev/null; then
+    assert_ok "unit PIDFile matches the resolved PID file"
+else
+    assert_fail "unit PIDFile matches the resolved PID file" "PIDFile=${TMP}/server.pid" "missing"
+fi
+if grep -qF "systemctl enable server.service" "${TMP}/systemctl.log" 2>/dev/null; then
+    assert_ok "enable calls systemctl enable"
+else
+    assert_fail "enable calls systemctl enable" "systemctl enable server.service" "$(cat "${TMP}/systemctl.log" 2>/dev/null)"
+fi
+
+out=$(inst --system --unit-dir "${TMP}/unit" disable)
+assert_eq "install disable succeeds" "0" "$?"
+assert_eq "unit file is removed" "0" "$([ -f "${TMP}/unit/server.service" ] && echo 1 || echo 0)"
+if grep -qF "systemctl disable server.service" "${TMP}/systemctl.log" 2>/dev/null; then
+    assert_ok "disable calls systemctl disable"
+else
+    assert_fail "disable calls systemctl disable" "systemctl disable server.service" "$(cat "${TMP}/systemctl.log" 2>/dev/null)"
+fi
+out=$(inst --system --unit-dir "${TMP}/unit" disable)
+assert_eq "disable is idempotent" "0" "$?"
 
 # -----------------------------------------------------------------------------
 echo
