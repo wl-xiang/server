@@ -3,7 +3,7 @@
 # Server Manager - background service management script.
 # POSIX sh compatible (dash / bash / busybox ash).
 #
-# Commands: start | stop | shutdown | restart | reload | status | health | paths
+# Commands: start (up) | stop (down) | shutdown | restart | reload | status | health | paths
 #           config | configtest | doctor | ps | logs | clean | version | help
 # =============================================================================
 
@@ -2626,7 +2626,9 @@ Global options (before the command):
 
 Commands:
   start       Start the service in the background (or --foreground)
+              (alias: up)
   stop        Gracefully stop (SIGTERM, escalating to SIGKILL after timeout)
+              (alias: down)
   shutdown    Forcefully stop the service (SIGKILL; alias for stop --force)
   restart     Restart the service (accepts the same options as start)
   reload      Run RELOAD_COMMAND against the running service
@@ -2690,7 +2692,7 @@ trap 'release_lock' EXIT
 # Dispatch
 # -----------------------------------------------------------------------------
 case "$1" in
-    start)
+    start|up)
         shift
         parse_start_options "$@"
         _dp_rc=$?
@@ -2698,7 +2700,7 @@ case "$1" in
         do_start
         exit $?
         ;;
-    stop)
+    stop|down)
         shift
         do_stop "$@"
         exit $?
